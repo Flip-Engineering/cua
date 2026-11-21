@@ -400,6 +400,12 @@ jobs:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
         with:
           ref: ${{ needs.version.outputs.ref }}
+      - &windows_target_dir
+        name: Use a short Windows build directory
+        run: |
+          # MSBuild's CMake compiler check uses nested trace paths under Cargo's output.
+          target_dir=$(cygpath -am "$RUNNER_TEMP/cua-target")
+          printf 'CARGO_TARGET_DIR=%s\n' "$target_dir" >> "$GITHUB_ENV"
       - name: Install protoc
         uses: ./.github/actions/setup-protoc
       - uses: dtolnay/rust-toolchain@1.97.1
@@ -407,7 +413,7 @@ jobs:
           targets: x86_64-pc-windows-msvc
       - uses: ./.github/actions/rust-cache
         with:
-          workspaces: "libs/cua-spacesd -> target"
+          workspaces: libs/cua-spacesd
           shared-key: libs-cua-spacesd-release
       - name: Require Authenticode for a published release
         if: env.PUBLISH == 'true' && github.repository == 'trycua/cua' && (vars.AZURE_CLIENT_ID == '' || vars.AZURE_ARTIFACT_SIGNING_ENDPOINT == '')
@@ -436,7 +442,7 @@ jobs:
           signing-account-name: ${{ vars.AZURE_ARTIFACT_SIGNING_ACCOUNT_NAME }}
           certificate-profile-name: ${{ vars.AZURE_ARTIFACT_SIGNING_CERTIFICATE_PROFILE_NAME }}
           files: |
-            ${{ github.workspace }}\libs\cua-spacesd\target\x86_64-pc-windows-msvc\release\cua-spacesd.exe
+            ${{ env.CARGO_TARGET_DIR }}/${{ env.TARGET }}/release/cua-spacesd.exe
           file-digest: SHA256
           timestamp-rfc3161: http://timestamp.acs.microsoft.com
           timestamp-digest: SHA256
@@ -446,16 +452,16 @@ jobs:
         if: vars.AZURE_CLIENT_ID != '' && vars.AZURE_ARTIFACT_SIGNING_ENDPOINT != ''
         shell: pwsh
         run: |
-          $sig = Get-AuthenticodeSignature -FilePath "libs/cua-spacesd/target/$env:TARGET/release/cua-spacesd.exe"
+          $sig = Get-AuthenticodeSignature -FilePath "$env:CARGO_TARGET_DIR/$env:TARGET/release/cua-spacesd.exe"
           $sig | Format-List Status, StatusMessage, SignerCertificate
           if ($sig.Status -ne 'Valid') { throw "invalid Authenticode signature: $($sig.StatusMessage)" }
       - name: Smoke test
         working-directory: libs/cua-spacesd
-        run: '"target/$TARGET/release/cua-spacesd.exe" --version'
+        run: '"$CARGO_TARGET_DIR/$TARGET/release/cua-spacesd.exe" --version'
       - name: Package
         working-directory: libs/cua-spacesd
         run: |
-          bash packaging/release/package.sh --binary "target/$TARGET/release/cua-spacesd.exe" \
+          bash packaging/release/package.sh --binary "$CARGO_TARGET_DIR/$TARGET/release/cua-spacesd.exe" \
             --target "$TARGET" --out "$GITHUB_WORKSPACE/dist"
       - name: Signing status
         env:
@@ -590,6 +596,7 @@ jobs:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
         with:
           ref: ${{ needs.version.outputs.ref }}
+      - *windows_target_dir
       - name: Install protoc
         uses: ./.github/actions/setup-protoc
       - uses: dtolnay/rust-toolchain@1.97.1
@@ -612,7 +619,7 @@ jobs:
         run: netgw/build.sh "$RUNNER_TEMP/cua-netgw"
       - name: Check the native Windows VM interfaces
         run: |
-          cli="libs/cua/target/$TARGET/release/cua-spaces-cli.exe"
+          cli="$CARGO_TARGET_DIR/$TARGET/release/cua-spaces-cli.exe"
           "$cli" host config --help
           "$cli" daemon --help
           "$cli" mcp --help
@@ -623,7 +630,7 @@ jobs:
           mkdir -p dist
           name="cua-spaces-cli-$TARGET.exe"
           gateway="cua-netgw-$TARGET.exe"
-          cp "libs/cua/target/$TARGET/release/cua-spaces-cli.exe" "dist/$name"
+          cp "$CARGO_TARGET_DIR/$TARGET/release/cua-spaces-cli.exe" "dist/$name"
           cp "$RUNNER_TEMP/cua-netgw/cua-netgw.exe" "dist/$gateway"
           cp libs/cua/crates/cua-spaces-cli/LICENSE dist/LICENSE-FSL-1.1-MIT
           cp libs/cua/netgw/NOTICE dist/cua-netgw-NOTICE.txt
