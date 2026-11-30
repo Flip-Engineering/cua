@@ -1485,8 +1485,8 @@ pub(crate) fn work_keyboard_text(
     pacing: TypePacing,
     grab_focus: impl FnOnce() -> Result<()>,
 ) -> Result<KeyboardDeliveryReport> {
-    work_keyboard_operation(cursor_id, pid, grab_focus, || {
-        mpx_keyboard::keyboard_text_locked(cursor_id, window, text, pacing)
+    work_keyboard_operation(cursor_id, pid, || {
+        mpx_keyboard::keyboard_text_locked(cursor_id, window, text, pacing, grab_focus)
     })
 }
 
@@ -1498,24 +1498,20 @@ pub(crate) fn work_keyboard_key(
     modifiers: &[&str],
     grab_focus: impl FnOnce() -> Result<()>,
 ) -> Result<KeyboardDeliveryReport> {
-    work_keyboard_operation(cursor_id, pid, grab_focus, || {
-        mpx_keyboard::keyboard_key_locked(cursor_id, window, key, modifiers)
+    work_keyboard_operation(cursor_id, pid, || {
+        mpx_keyboard::keyboard_key_locked(cursor_id, window, key, modifiers, grab_focus)
     })
 }
 
 fn work_keyboard_operation(
     cursor_id: &str,
     pid: u32,
-    grab_focus: impl FnOnce() -> Result<()>,
     deliver: impl FnOnce() -> Result<KeyboardDeliveryReport>,
 ) -> Result<KeyboardDeliveryReport> {
     // The snapshot and restore can affect other windows of the same process.
     // Keep both, GrabFocus, and native delivery in the same MPX operation.
     let _operation = mpx_op_guard(cursor_id);
-    let (mut report, guard) = focus_guard::guarded(Some(pid), || {
-        grab_focus()?;
-        deliver()
-    })?;
+    let (mut report, guard) = focus_guard::guarded(Some(pid), deliver)?;
     report.focus_guard = guard;
     Ok(report)
 }
@@ -6787,20 +6783,19 @@ mod work_input_tests {
     fn work_input_keyboard_holds_the_operation_through_focus_and_delivery() {
         let session = "work-input-focus-test";
         let focused = Cell::new(false);
-        let delivery_error = work_keyboard_operation(
-            session,
-            std::process::id(),
-            || {
-                assert!(MPX_OP_LOCK.try_lock().is_err());
-                focused.set(true);
-                Ok(())
-            },
-            || {
-                assert!(focused.get());
-                assert!(MPX_OP_LOCK.try_lock().is_err());
-                bail!("stand-in delivery refused")
-            },
-        )
+        let delivery_error = work_keyboard_operation(session, std::process::id(), || {
+            mpx_keyboard::prepare_keyboard_focus(
+                || Ok(()),
+                || {
+                    assert!(MPX_OP_LOCK.try_lock().is_err());
+                    focused.set(true);
+                    Ok(())
+                },
+            )?;
+            assert!(focused.get());
+            assert!(MPX_OP_LOCK.try_lock().is_err());
+            bail!("stand-in delivery refused")
+        })
         .unwrap_err();
         assert_eq!(delivery_error.to_string(), "stand-in delivery refused");
         forget_master_pointer(session);

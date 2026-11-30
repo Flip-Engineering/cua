@@ -678,6 +678,53 @@ impl StepPacing {
     }
 }
 
+fn focus_master_keyboard(
+    display: *mut x11::xlib::Display,
+    keyboard_id: i32,
+    window: x11::xlib::Window,
+) -> Result<()> {
+    // A BadWindow/BadMatch from XISetFocus (target unmapped meanwhile) must
+    // surface as an error, not take the daemon down through Xlib's default
+    // handler.
+    let previous_handler = unsafe { x11::xlib::XSetErrorHandler(Some(ignore_x_error)) };
+    // XISetFocus reports async BadWindow/BadMatch (window not viewable)
+    // through the error handler, so a stale GetFocus is the real signal.
+    // Retry once — a freshly mapped/raised toplevel can miss the first set.
+    let mut focus_taken = false;
+    for attempt in 0..2 {
+        let rc = unsafe {
+            x11::xinput2::XISetFocus(display, keyboard_id, window, x11::xlib::CurrentTime)
+        };
+        unsafe { x11::xlib::XSync(display, 0) };
+        if rc == 0 && xi_get_focus(display, keyboard_id) == Some(window) {
+            focus_taken = true;
+            break;
+        }
+        if attempt == 0 {
+            sleep(Duration::from_millis(30));
+        }
+    }
+    unsafe { x11::xlib::XSetErrorHandler(previous_handler) };
+    if !focus_taken {
+        bail!(
+            "virtual master keyboard could not take focus on window 0x{window:x} \
+             (not viewable, or another client owns the master focus)"
+        );
+    }
+
+    Ok(())
+}
+
+pub(super) fn prepare_keyboard_focus(
+    take_master_focus: impl FnOnce() -> Result<()>,
+    focus_element: impl FnOnce() -> Result<()>,
+) -> Result<()> {
+    // A toolkit may accept GrabFocus before the widget can become focused.
+    // Give this work's keyboard focus to its window before asking the toolkit.
+    take_master_focus()?;
+    focus_element()
+}
+
 /// Deliver `steps` to `target_window` through the session's virtual master
 /// keyboard. The caller holds the session's MPX operation guard. `borrowed`
 /// keeps any spare-keycode remaps alive until the server has processed the
@@ -689,6 +736,7 @@ fn deliver(
     mut borrowed: BorrowedKeycodes<'_>,
     keymap_conn: &RustConnection,
     pacing: StepPacing,
+    focus_element: impl FnOnce() -> Result<()>,
 ) -> Result<KeyboardDeliveryReport> {
     // The kernel drops a press of a held key and a release of a free one, so
     // the server would never report them and the confirm count would stall.
@@ -708,34 +756,10 @@ fn deliver(
         let core_before = core_focus(display);
         let released_stuck = release_stuck_virtual_input(cursor_id, display, ids, &keyboard.device);
         let mut delivery = Delivery::begin(display, cursor_id, keyboard)?;
-        // A BadWindow/BadMatch from XISetFocus (target unmapped meanwhile) must
-        // surface as an error, not take the daemon down through Xlib's default
-        // handler.
-        let previous_handler = unsafe { x11::xlib::XSetErrorHandler(Some(ignore_x_error)) };
-        // XISetFocus reports async BadWindow/BadMatch (window not viewable)
-        // through the error handler, so a stale GetFocus is the real signal.
-        // Retry once — a freshly mapped/raised toplevel can miss the first set.
-        let mut focus_taken = false;
-        for attempt in 0..2 {
-            let rc = unsafe {
-                x11::xinput2::XISetFocus(display, ids.keyboard_id, window, x11::xlib::CurrentTime)
-            };
-            unsafe { x11::xlib::XSync(display, 0) };
-            if rc == 0 && xi_get_focus(display, ids.keyboard_id) == Some(window) {
-                focus_taken = true;
-                break;
-            }
-            if attempt == 0 {
-                sleep(Duration::from_millis(30));
-            }
-        }
-        unsafe { x11::xlib::XSetErrorHandler(previous_handler) };
-        if !focus_taken {
-            bail!(
-                "virtual master keyboard could not take focus on window 0x{target_window:x} \
-                 (not viewable, or another client owns the master focus)"
-            );
-        }
+        prepare_keyboard_focus(
+            || focus_master_keyboard(display, ids.keyboard_id, window),
+            focus_element,
+        )?;
 
         let confirm_at = confirm_points(steps);
         for (sent, step) in steps.iter().enumerate() {
@@ -893,7 +917,7 @@ fn keyboard_text(
     pacing: super::TypePacing,
 ) -> Result<KeyboardDeliveryReport> {
     let (_op, cursor_id) = session_guard(session, target_window)?;
-    keyboard_text_locked(&cursor_id, target_window, text, pacing)
+    keyboard_text_locked(&cursor_id, target_window, text, pacing, || Ok(()))
 }
 
 pub(super) fn keyboard_text_locked(
@@ -901,6 +925,7 @@ pub(super) fn keyboard_text_locked(
     target_window: u64,
     text: &str,
     pacing: super::TypePacing,
+    focus_element: impl FnOnce() -> Result<()>,
 ) -> Result<KeyboardDeliveryReport> {
     let keymap = Keymap::load()?;
     // Characters absent from the keymap (a sparse layout, or a non-Latin
@@ -922,6 +947,7 @@ pub(super) fn keyboard_text_locked(
         BorrowedKeycodes::new(guards),
         &keymap.conn,
         StepPacing::for_text(pacing),
+        focus_element,
     )
 }
 
@@ -951,7 +977,7 @@ fn keyboard_key(
     modifiers: &[&str],
 ) -> Result<KeyboardDeliveryReport> {
     let (_op, cursor_id) = session_guard(session, target_window)?;
-    keyboard_key_locked(&cursor_id, target_window, key, modifiers)
+    keyboard_key_locked(&cursor_id, target_window, key, modifiers, || Ok(()))
 }
 
 pub(super) fn keyboard_key_locked(
@@ -959,6 +985,7 @@ pub(super) fn keyboard_key_locked(
     target_window: u64,
     key: &str,
     modifiers: &[&str],
+    focus_element: impl FnOnce() -> Result<()>,
 ) -> Result<KeyboardDeliveryReport> {
     let mut keymap = Keymap::load()?;
     let mut guards = Vec::new();
@@ -988,12 +1015,44 @@ pub(super) fn keyboard_key_locked(
         BorrowedKeycodes::new(guards),
         &keymap.conn,
         StepPacing::keys(),
+        focus_element,
     )
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn work_input_element_focus_follows_its_master_keyboard_focus() {
+        use std::cell::Cell;
+
+        let master_focused = Cell::new(false);
+        prepare_keyboard_focus(
+            || {
+                master_focused.set(true);
+                Ok(())
+            },
+            || {
+                assert!(
+                    master_focused.get(),
+                    "work keyboard must already target the window"
+                );
+                Ok(())
+            },
+        )
+        .unwrap();
+
+        let refused = prepare_keyboard_focus(
+            || bail!("work keyboard could not focus the window"),
+            || panic!("element focus ran after the master keyboard focus was refused"),
+        )
+        .unwrap_err();
+        assert_eq!(
+            refused.to_string(),
+            "work keyboard could not focus the window"
+        );
+    }
 
     #[test]
     fn keys_for_an_unowned_popup_report_the_owner_gone_before_any_keymap_work() {
