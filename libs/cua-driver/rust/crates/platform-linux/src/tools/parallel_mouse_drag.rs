@@ -128,6 +128,13 @@ impl Tool for ParallelMouseDragTool {
     }
 
     async fn invoke(&self, args: Value) -> ToolResult {
+        let cursor = super::impl_::resolve_cursor_key(&args);
+        if crate::input::work_input_name(&cursor).is_some() {
+            return ToolResult::error(
+                "Parallel drags need multiple pointers. This work has one pointer.",
+            )
+            .with_structured(json!({"code": "work_input_unavailable"}));
+        }
         // Nested cua-compositor: run the drags as concurrent multi-cursor
         // injections (window-local, no X11 MPX/geometry needed).
         if crate::wayland::is_inject_mode() {

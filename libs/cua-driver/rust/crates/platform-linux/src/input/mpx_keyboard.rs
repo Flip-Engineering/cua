@@ -295,11 +295,17 @@ fn create_uinput_keyboard(name: &str) -> Result<VirtualDevice> {
         for code in 1..=MAX_EVDEV_KEY {
             keys.insert(Key::new(code));
         }
-        Ok(evdev::uinput::VirtualDeviceBuilder::new()?
-            .name(name)
-            .with_keys(&keys)?
-            .build()?)
+        Ok(
+            super::with_uinput_access(evdev::uinput::VirtualDeviceBuilder::new)?
+                .name(name)
+                .with_keys(&keys)?
+                .build()?,
+        )
     })
+}
+
+pub(super) fn prepare_keyboard(cursor_id: &str) -> Result<()> {
+    plugged_keyboard(cursor_id).map(|_| ())
 }
 
 /// The session's plugged-in keyboard, plugging one in first when it has none;
@@ -887,6 +893,15 @@ fn keyboard_text(
     pacing: super::TypePacing,
 ) -> Result<KeyboardDeliveryReport> {
     let (_op, cursor_id) = session_guard(session, target_window)?;
+    keyboard_text_locked(&cursor_id, target_window, text, pacing)
+}
+
+pub(super) fn keyboard_text_locked(
+    cursor_id: &str,
+    target_window: u64,
+    text: &str,
+    pacing: super::TypePacing,
+) -> Result<KeyboardDeliveryReport> {
     let keymap = Keymap::load()?;
     // Characters absent from the keymap (a sparse layout, or a non-Latin
     // glyph) are hosted on spare keycodes, with a guard that
@@ -901,7 +916,7 @@ fn keyboard_text(
             keycode_for_keysym(&keymap.conn, mapping, keysym_for_char(ch), &ch.to_string())
         })?;
     deliver(
-        &cursor_id,
+        cursor_id,
         target_window,
         &steps,
         BorrowedKeycodes::new(guards),
@@ -936,6 +951,15 @@ fn keyboard_key(
     modifiers: &[&str],
 ) -> Result<KeyboardDeliveryReport> {
     let (_op, cursor_id) = session_guard(session, target_window)?;
+    keyboard_key_locked(&cursor_id, target_window, key, modifiers)
+}
+
+pub(super) fn keyboard_key_locked(
+    cursor_id: &str,
+    target_window: u64,
+    key: &str,
+    modifiers: &[&str],
+) -> Result<KeyboardDeliveryReport> {
     let mut keymap = Keymap::load()?;
     let mut guards = Vec::new();
     let mut modifier_keycodes = Vec::with_capacity(modifiers.len());
@@ -958,7 +982,7 @@ fn keyboard_key(
     };
     let steps = plan_chord(&modifier_keycodes, keycode, needs_shift, keymap.shift);
     deliver(
-        &cursor_id,
+        cursor_id,
         target_window,
         &steps,
         BorrowedKeycodes::new(guards),

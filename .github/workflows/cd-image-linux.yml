@@ -148,7 +148,14 @@ env:
   SERIES: "24.04"
 
 jobs:
+  work-input-scripts:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+      - run: python3 -m unittest discover -s libs/images/linux/tests -p "work*_test.py"
+
   meta:
+    needs: work-input-scripts
     if: ${{ !startsWith(github.head_ref, 'release-please--branches--') && (inputs.promote_run == '' && inputs.doctor_children == '') }}
     runs-on: ubuntu-latest
     outputs:

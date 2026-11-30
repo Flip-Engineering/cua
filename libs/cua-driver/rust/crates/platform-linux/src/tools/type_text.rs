@@ -869,6 +869,11 @@ impl Tool for TypeTextTool {
             };
         }
 
+        let work_cursor = resolve_cursor_key(&args);
+        if crate::input::work_input_name(&work_cursor).is_some() {
+            return type_with_work_keyboard(work_cursor, pid, xid, text, pacing, token).await;
+        }
+
         // Terminal short-circuit: when the target window's WM_CLASS marks it
         // as a terminal emulator (Ghostty / Alacritty / kitty / …), skip the
         // AT-SPI path entirely. Terminals expose an editable text area that
@@ -1218,6 +1223,32 @@ impl Tool for TypeTextTool {
             Ok(Err(e)) => input_error_result(e),
             Err(e) => ToolResult::error(format!("Task error: {e}")),
         }
+    }
+}
+
+pub(crate) async fn type_with_work_keyboard(
+    cursor_id: String,
+    pid: u32,
+    window: u64,
+    text: String,
+    pacing: crate::input::TypePacing,
+    element: Option<crate::atspi::TokenElement>,
+) -> ToolResult {
+    let text_len = text.chars().count();
+    let result = spawn_blocking_bounded(
+        "work keyboard",
+        text_typing_budget(&text) + paced_extra(text_len, pacing),
+        move || {
+            crate::input::work_keyboard_text(&cursor_id, pid, window, &text, pacing, || {
+                super::impl_::grab_focus_for_background(pid, element.as_ref())
+            })
+        },
+    )
+    .await;
+    match result {
+        Ok(Ok(report)) => type_text_mpx_result(text_len, report),
+        Ok(Err(error)) => input_error_result(error),
+        Err(error) => ToolResult::error(format!("Task error: {error}")),
     }
 }
 

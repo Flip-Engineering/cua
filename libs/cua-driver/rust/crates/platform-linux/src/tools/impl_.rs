@@ -2313,10 +2313,13 @@ pub(crate) fn background_key_route(
     modifiers: &[&str],
     element: Option<&crate::atspi::TokenElement>,
 ) -> anyhow::Result<KeyRoute> {
+    if crate::input::work_input_name(cursor_id).is_some() {
+        return crate::input::work_keyboard_key(cursor_id, pid, xid, key, modifiers, || {
+            grab_focus_for_background(pid, element)
+        })
+        .map(KeyRoute::Mpx);
+    }
     if crate::input::real_keyboard_input_available() {
-        // The element GrabFocus and the delivery run under one focus guard:
-        // GTK can raise/activate the toplevel for either, and the guard
-        // restores the user's focus and reports it (see `focus_guard`).
         let delivered = crate::input::focus_guard::guarded(Some(pid), || {
             grab_focus_for_background(pid, element)?;
             background_virtual_key(cursor_id, pid, xid, key, modifiers)
@@ -2368,7 +2371,7 @@ const GRAB_FOCUS_FAILURE_PREFIX: &str = "grab_focus_failed";
 /// AT-SPI `Component.GrabFocus` on the addressed element, for the background
 /// keyboard routes. Failures carry a prefix so the caller never mistakes them
 /// for a delivery failure worth a synthetic-event fallback.
-fn grab_focus_for_background(
+pub(crate) fn grab_focus_for_background(
     pid: u32,
     element: Option<&crate::atspi::TokenElement>,
 ) -> anyhow::Result<()> {
@@ -5273,6 +5276,9 @@ pub fn build_registry_with_provider(
                 crate::overlay::remove_cursor(cursor.config.cursor_id);
             }
         });
+    }
+    if std::env::var("CUA_WORK_INPUT").as_deref() == Ok("1") {
+        r.register(Box::new(super::work_input::StartWorkInput));
     }
     r.register(Box::new(ListAppsTool));
     r.register(Box::new(ListWindowsTool));

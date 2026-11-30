@@ -1,0 +1,18 @@
+[Unit]
+Description=Xorg display for the Cua VM desktop
+Requires=systemd-udevd.service systemd-sysctl.service
+After=systemd-udevd.service systemd-sysctl.service
+Wants=cua-desktop.service
+
+[Service]
+Type=exec
+User=cua-xorg
+NoNewPrivileges=yes
+Environment=CUA_DISPLAY=:1 XDG_DATA_HOME=/run/cua-xorg
+EnvironmentFile=-/etc/cua/desktop.env
+RuntimeDirectory=cua-xorg
+ExecStartPre=+/opt/cua/bin/prepare-xorg.sh /etc/X11/cua-xorg.conf
+# Xorg does not open a VT or handle VT switching on a seat other than seat0.
+ExecStart=/usr/lib/xorg/Xorg ${CUA_DISPLAY} -seat seat-cua -config cua-xorg.conf -nolisten tcp -noreset
+ExecStartPost=+/usr/sbin/runuser -u cua -- /opt/cua/bin/wait-xorg.sh
+Restart=on-failure

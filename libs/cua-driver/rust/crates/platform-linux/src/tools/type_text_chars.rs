@@ -93,6 +93,18 @@ impl Tool for TypeTextCharsTool {
                 }
             }
         };
+        let cursor_id = super::impl_::resolve_cursor_key(&args);
+        if crate::input::work_input_name(&cursor_id).is_some() {
+            return super::type_text::type_with_work_keyboard(
+                cursor_id,
+                pid,
+                xid,
+                text,
+                crate::input::TypePacing { delay_ms },
+                None,
+            )
+            .await;
+        }
         let text_len = text.chars().count();
         let result = spawn_blocking_bounded(
             "type_text_chars",

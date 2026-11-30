@@ -411,12 +411,14 @@ impl Tool for PressKeyTool {
         // A preceding PX click establishes internal widget focus and gives the
         // prior top-level back; this transaction activates the target again,
         // and the toolkit keeps the widget focus it set.
-        let deliver_fg = delivery.is_foreground();
+        let work_keyboard = crate::input::work_input_name(&cursor_id).is_some();
+        let deliver_fg = delivery.is_foreground() && !work_keyboard;
         let result = spawn_blocking_bounded(
             "press_key",
             foreground_budget(1),
             move || -> anyhow::Result<KeyRoute> {
-            if resolved_element_index.is_none()
+            if !work_keyboard
+                && resolved_element_index.is_none()
                 && mods.is_empty()
                 && is_enter_key(&key_for_task)
                 && inject_terminal_input(pid, xid, "\n")?

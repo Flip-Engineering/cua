@@ -359,6 +359,7 @@ struct LifecycleRecord {
     /// default TTL so tests and process-level configuration can still supply
     /// that fallback.
     idle_ttl: Option<Duration>,
+    work_input: bool,
     in_flight: usize,
     pending_end: Option<SessionEndReason>,
     /// Whether an `end_session` asked for the pending end. A transport close
@@ -546,6 +547,7 @@ fn begin_session_dispatch_inner(
                 started_at: now,
                 last_activity: Instant::now(),
                 idle_ttl,
+                work_input: false,
                 in_flight: 0,
                 pending_end: None,
                 pending_explicit_end: false,
@@ -654,6 +656,7 @@ fn activate_session_inner(
                     started_at: now,
                     last_activity: Instant::now(),
                     idle_ttl,
+                    work_input: false,
                     in_flight: 0,
                     pending_end: None,
                     pending_explicit_end: false,
@@ -740,6 +743,7 @@ pub fn activate_or_revive_session_for_owner(
                     started_at: now,
                     last_activity: Instant::now(),
                     idle_ttl,
+                    work_input: false,
                     in_flight: 0,
                     pending_end: None,
                     pending_explicit_end: false,
@@ -753,6 +757,29 @@ pub fn activate_or_revive_session_for_owner(
         revived
     };
     Ok(revived)
+}
+
+/// Mark a session for isolated work input while keeping its idle timeout.
+pub fn mark_work_input(session_id: &str) -> bool {
+    let mut registry = lifecycle_records()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    let Some(record) = registry.get_mut(session_id) else {
+        return false;
+    };
+    if record.pending_end.is_some() {
+        return false;
+    }
+    record.work_input = true;
+    true
+}
+
+pub(crate) fn has_work_input(session_id: &str) -> bool {
+    lifecycle_records()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .get(session_id)
+        .is_some_and(|record| record.work_input)
 }
 
 pub fn session_snapshot(
@@ -2903,6 +2930,26 @@ mod tests {
         assert_eq!(cleanup_calls.load(Ordering::SeqCst), 1);
         assert!(end_session_for_owner(sid, owner));
         assert_eq!(cleanup_calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn work_input_sessions_keep_the_driver_idle_timeout() {
+        let session = "test-work-input-lifecycle";
+        let owner = "test-work-input-transport";
+        activate_session(
+            session,
+            Some("work"),
+            owner,
+            false,
+            SessionTransport::Daemon,
+            SessionClientKind::PythonSdk,
+        )
+        .unwrap();
+
+        assert!(mark_work_input(session));
+        assert!(has_work_input(session));
+        assert_eq!(evict_idle_with_prefix(Duration::ZERO, session), [session]);
+        assert!(!has_work_input(session));
     }
 
     #[test]

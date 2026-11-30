@@ -418,8 +418,9 @@ impl Tool for HotkeyTool {
                 None
             }
         };
-        let deliver_fg = delivery.is_foreground();
         let cursor_id = resolve_cursor_key(&args);
+        let deliver_fg =
+            delivery.is_foreground() && crate::input::work_input_name(&cursor_id).is_none();
 
         let result = spawn_blocking_bounded(
             "hotkey",

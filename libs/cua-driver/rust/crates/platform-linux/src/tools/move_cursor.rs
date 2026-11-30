@@ -62,6 +62,11 @@ impl Tool for MoveCursorTool {
                 Err(result) => return result,
             };
             let (x, y) = (input.x, input.y);
+            if let Some(cursor) = named_session_cursor_key(&args)
+                .filter(|key| crate::input::work_input_name(key).is_some())
+            {
+                return self.move_work_pointer(&cursor, x, y).await;
+            }
             let xi = x.round() as i32;
             let yi = y.round() as i32;
             let wayland = crate::wayland::is_wayland();
@@ -105,6 +110,9 @@ impl Tool for MoveCursorTool {
         let x = args.f64_or("x", 0.0);
         let y = args.f64_or("y", 0.0);
         let cursor_id = resolve_cursor_key(&args);
+        if crate::input::work_input_name(&cursor_id).is_some() {
+            return self.move_work_pointer(&cursor_id, x, y).await;
+        }
         // End pointing upper-left (45°) — matches Swift's
         // `AgentCursor.animateAndWait(endAngleDegrees: 45)` convention so the
         // overlay arrow settles to the natural macOS-style pose.
@@ -118,6 +126,25 @@ impl Tool for MoveCursorTool {
 }
 
 impl MoveCursorTool {
+    async fn move_work_pointer(&self, cursor: &str, x: f64, y: f64) -> ToolResult {
+        let pointer = cursor.to_owned();
+        let result = spawn_blocking_bounded("move_cursor", foreground_budget(0), move || {
+            crate::input::move_work_pointer(&pointer, x.round() as i32, y.round() as i32)
+        })
+        .await;
+        match result {
+            Ok(Ok(())) => {
+                reveal_pointer_action_for(&self.state, cursor, x, y, false).await;
+                ToolResult::text(format!("Moved this work's pointer to ({x}, {y})."))
+                    .with_structured(json!({
+                        "path": "linux_x11_mpx_uinput", "x": x, "y": y, "effect": "unverifiable"
+                    }))
+            }
+            Ok(Err(error)) => input_error_result(error),
+            Err(error) => ToolResult::error(format!("Task error: {error}")),
+        }
+    }
+
     /// `target: {kind: "window", pid, window_id}`: x/y are window screenshot
     /// pixels, as for `click`. Moves the agent cursor over that point and, on
     /// Hyprland, hovers the app there through the lane's agent seat (`HOVER`),
@@ -159,6 +186,9 @@ impl MoveCursorTool {
             cursor_overlay::OverlayCommand::PinAbove(xid),
         );
         if let Some((sx, sy)) = screen {
+            if crate::input::work_input_name(&cursor_id).is_some() {
+                return self.move_work_pointer(&cursor_id, sx, sy).await;
+            }
             reveal_pointer_action_for(&self.state, &cursor_id, sx, sy, false).await;
         }
         let moved = format!(

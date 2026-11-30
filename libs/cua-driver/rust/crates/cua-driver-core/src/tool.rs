@@ -2114,6 +2114,14 @@ impl ToolRegistry {
             .and_then(Value::as_str)
             .map(str::to_owned);
         if let Some(session) = runtime_session.as_deref() {
+            if crate::session::has_work_input(session)
+                && requires_shared_work_input(resolved_name, &args)
+            {
+                return protected_refusal(
+                    "work_input_unavailable",
+                    "This input needs a window target and background delivery to use the work's pointer and keyboard.",
+                );
+            }
             let owner = args
                 .get("_transport_session_id")
                 .and_then(Value::as_str)
@@ -3630,6 +3638,18 @@ fn is_physical_desktop_action(tool: &str) -> bool {
     cua_driver_contract::is_desktop_action_result_tool(tool) || tool == "bring_to_front"
 }
 
+// This applies at invocation of every step, including calls nested inside
+// run_steps. The work cursor has its own implementation for desktop positions.
+fn requires_shared_work_input(tool: &str, args: &Value) -> bool {
+    is_physical_desktop_action(tool)
+        && tool != "move_cursor"
+        && (args["scope"] == "desktop"
+            || args["coordinate_frame"] == "desktop"
+            || args.pointer("/target/kind").and_then(Value::as_str) == Some("desktop")
+            || args["delivery_mode"] == "foreground"
+            || args["dispatch"] == "foreground")
+}
+
 fn requires_desktop_coordination(tool: &str, args: &Value, independent_lane: bool) -> bool {
     if !is_physical_desktop_action(tool) {
         return false;
@@ -4831,6 +4851,40 @@ resources:
             .content
             .iter()
             .any(|content| matches!(content, crate::protocol::Content::Text { text, .. } if text.contains("idle timeout"))));
+    }
+
+    #[tokio::test]
+    async fn work_input_refuses_shared_pointer_and_keyboard_routes() {
+        let hits = Arc::new(AtomicUsize::new(0));
+        let registry = argument_registry("type_text", None, hits.clone());
+        let context = unrestricted_context();
+        let label = "work-input-guard";
+        let session = context.runtime_session_key(label);
+        let owner = context.transport_session().unwrap_or(&session);
+        crate::session::activate_session(
+            &session,
+            Some(label),
+            owner,
+            false,
+            crate::session::SessionTransport::Daemon,
+            crate::session::SessionClientKind::PythonSdk,
+        )
+        .unwrap();
+        assert!(crate::session::mark_work_input(&session));
+
+        let reply = registry
+            .invoke_with_context(
+                "type_text",
+                serde_json::json!({"scope": "desktop", "session": label, "text": "sample"}),
+                context.clone(),
+            )
+            .await;
+        assert_eq!(hits.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            reply.structured_content.unwrap()["refusal"]["code"],
+            "work_input_unavailable"
+        );
+        assert!(crate::session::end_session_for_owner(&session, owner));
     }
 
     #[tokio::test]

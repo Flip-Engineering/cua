@@ -75,6 +75,8 @@ mod type_text;
 #[cfg(target_os = "linux")]
 mod type_text_chars;
 #[cfg(target_os = "linux")]
+mod work_input;
+#[cfg(target_os = "linux")]
 mod zoom;
 
 #[cfg(not(target_os = "linux"))]

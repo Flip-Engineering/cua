@@ -103,7 +103,7 @@ RUN apt-get update \
       supervisor dbus dbus-x11 dbus-user-session \
       xfce4 xfce4-terminal xfwm4 xfdesktop4 xfce4-panel xfce4-settings thunar \
       greybird-gtk-theme adwaita-icon-theme-full fonts-dejavu-core fonts-liberation \
-      xvfb \
+      xvfb xserver-xorg-core xserver-xorg-video-dummy xserver-xorg-input-libinput xcvt xinput \
       at-spi2-core libatk-adaptor libgail-common \
       python3 python3-gi python3-gi-cairo gir1.2-gtk-3.0 gir1.2-atspi-2.0 python3-pyatspi \
       x11-utils x11-xserver-utils x11-apps xauth xdotool wmctrl xclip imagemagick \
@@ -202,6 +202,8 @@ COPY common/desktop/ /opt/cua/desktop/
 # /volume: where cua-spacesd mounts Cua Volume (FUSE, served by the client
 # through /volume; see VolumeService). Owned by the desktop user.
 RUN /opt/cua/desktop/install-desktop-user.sh cua 1000 \
+ && useradd --system --user-group --no-create-home --shell /usr/sbin/nologin cua-xorg \
+ && useradd --system --user-group --no-create-home --shell /usr/sbin/nologin cua-uinput \
  && install -d -o cua -g cua -m 0755 /volume \
  && sed -i 's/^WebBrowser=.*/WebBrowser=chromium/' /home/cua/.config/xfce4/helpers.rc \
  && ln -s /opt/cua/desktop/desktop-env.sh /usr/local/bin/desktop-env \
@@ -303,12 +305,14 @@ COPY linux/files/supervisor/supervisord.conf /etc/supervisor/supervisord.conf
 COPY linux/files/start-spacesd.sh linux/files/ensure-env-token.sh \
      linux/files/env-token-mode.sh linux/files/start-token-sync.sh \
      linux/files/start-audio.sh linux/files/cua-chromium \
-     linux/files/run-spacesd.sh /opt/cua/bin/
+     linux/files/run-spacesd.sh linux/files/prepare-xorg.sh linux/files/wait-xorg.sh /opt/cua/bin/
 COPY linux/files/pipewire/ /etc/pipewire/pipewire.conf.d/
 COPY linux/files/chromium.d/cua-sandbox /etc/chromium.d/cua-sandbox
 COPY linux/files/spacesd.healthcheck.sh /opt/cua/healthcheck.d/10-spacesd.sh
 COPY common/desktop/systemd/ linux/files/systemd/ /usr/lib/systemd/system/
-COPY linux/files/udev/ /usr/lib/udev/rules.d/
+COPY linux/files/udev/72-cua-uinput.rules /opt/cua/work-input/
+COPY linux/files/udev/70-cua-claim-secrets.rules /usr/lib/udev/rules.d/
+COPY linux/files/sysctl/99-cua-work-input.conf /opt/cua/work-input/
 COPY linux/fixtures/ /opt/cua/fixtures/
 COPY linux/image.json /etc/cua-image/image.json
 RUN install -d /opt/cua/entrypoint.d \

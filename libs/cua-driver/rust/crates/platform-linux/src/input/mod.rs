@@ -43,6 +43,7 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::ffi::{CStr, CString};
 use std::fs;
+use std::os::unix::fs::{FileTypeExt, MetadataExt};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::ptr;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
@@ -200,6 +201,58 @@ struct MasterPointerIds {
     _slave_pointer_id: i32,
 }
 
+static WORK_INPUT_NAMES: Mutex<Option<HashMap<String, Option<String>>>> = Mutex::new(None);
+
+pub(crate) fn work_input_name(cursor_id: &str) -> Option<Option<String>> {
+    WORK_INPUT_NAMES
+        .lock()
+        .unwrap()
+        .as_ref()
+        .and_then(|names| names.get(cursor_id))
+        .cloned()
+}
+
+pub(crate) fn start_work_input(cursor_id: &str, name: Option<String>) -> Result<()> {
+    if !real_pointer_input_available() {
+        return Err(uinput_unavailable(
+            "this display cannot attach uinput devices",
+        ));
+    }
+    start_work_input_with(
+        cursor_id,
+        name,
+        mpx_keyboard::prepare_keyboard,
+        cua_driver_core::session::mark_work_input,
+        release_idle_work_input,
+    )
+}
+
+fn start_work_input_with(
+    cursor_id: &str,
+    name: Option<String>,
+    attach: impl FnOnce(&str) -> Result<()>,
+    mark: impl FnOnce(&str) -> bool,
+    release: impl FnOnce(&str),
+) -> Result<()> {
+    let _operation = mpx_op_guard(cursor_id);
+    let attached = attach(cursor_id).and_then(|()| {
+        if !mark(cursor_id) {
+            bail!("the session ended while its input devices were being attached");
+        }
+        Ok(())
+    });
+    if let Err(error) = attached {
+        release(cursor_id);
+        return Err(error);
+    }
+    WORK_INPUT_NAMES
+        .lock()
+        .unwrap()
+        .get_or_insert_with(HashMap::new)
+        .insert(cursor_id.to_owned(), name);
+    Ok(())
+}
+
 static MPX_POINTERS: OnceLock<Mutex<HashMap<String, MasterPointerIds>>> = OnceLock::new();
 static UINPUT_POINTERS: OnceLock<Mutex<HashMap<String, Arc<Mutex<VirtualDevice>>>>> =
     OnceLock::new();
@@ -326,7 +379,11 @@ fn mpx_op_guard(cursor_id: &str) -> std::sync::MutexGuard<'static, ()> {
                 };
                 for cursor_id in stale {
                     tracing::info!(cursor_id, "releasing idle MPX master pair");
-                    forget_master_pointer_locked(&cursor_id);
+                    if work_input_name(&cursor_id).is_some() {
+                        release_idle_work_input(&cursor_id);
+                    } else {
+                        forget_master_pointer_locked(&cursor_id);
+                    }
                 }
             })
             .ok();
@@ -672,12 +729,48 @@ fn kde_x11_uinput_hotplug_is_unsafe_from_env() -> bool {
     )
 }
 
+/// The VM gives raw uinput to a non-login identity. The daemon already holds
+/// CAP_SETUID for its authenticated process service. Linux setfsuid is local
+/// to this thread, and the builder only needs it for the open.
+fn with_uinput_access<T>(open: impl FnOnce() -> std::io::Result<T>) -> std::io::Result<T> {
+    if std::env::var_os("CUA_WORK_INPUT").as_deref() != Some(std::ffi::OsStr::new("1")) {
+        return open();
+    }
+    let dev = fs::symlink_metadata("/dev/uinput")?;
+    if !dev.file_type().is_char_device() || dev.mode() & 0o777 != 0o600 || dev.uid() == 0 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "the VM uinput node must be a private character device",
+        ));
+    }
+
+    struct ResetFsUid(libc::uid_t);
+    impl Drop for ResetFsUid {
+        fn drop(&mut self) {
+            // SAFETY: setfsuid takes a numeric uid and changes only this thread.
+            unsafe { libc::setfsuid(self.0) };
+        }
+    }
+
+    // SAFETY: setfsuid returns the previous uid; querying with -1 leaves it alone.
+    let _reset = ResetFsUid(unsafe { libc::setfsuid(dev.uid()) } as libc::uid_t);
+    if unsafe { libc::setfsuid(libc::uid_t::MAX) } as libc::uid_t != dev.uid() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "the VM driver could not use the restricted uinput owner",
+        ));
+    }
+    open()
+}
+
 pub(crate) fn uinput_accessible() -> bool {
-    fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open("/dev/uinput")
-        .is_ok()
+    with_uinput_access(|| {
+        fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open("/dev/uinput")
+    })
+    .is_ok()
 }
 
 pub fn real_pointer_input_available() -> bool {
@@ -749,6 +842,7 @@ fn take_master_pair(display: *mut x11::xlib::Display, cursor_id: &str) -> Result
     // taken or added. A server without uinput hotplug (no udev/libinput) then
     // fails here with its hierarchy untouched, and never gains a pair that
     // could only be removed again.
+    check_work_input_capacity(display, 2)?;
     let uinput_device = create_uinput_pointer(&device_name)?;
     let slave_pointer_id = wait_for_slave_id(
         display,
@@ -789,7 +883,23 @@ pub fn forget_master_pointer(cursor_id: &str) {
     let _op = MPX_OP_LOCK
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    forget_master_pointer_locked(cursor_id);
+    let was_work = WORK_INPUT_NAMES
+        .lock()
+        .unwrap()
+        .as_mut()
+        .and_then(|names| names.remove(cursor_id))
+        .is_some();
+    if was_work {
+        release_idle_work_input(cursor_id);
+    } else {
+        forget_master_pointer_locked(cursor_id);
+    }
+}
+
+fn release_idle_work_input(cursor_id: &str) {
+    mpx_click_popups().lock().unwrap().remove(cursor_id);
+    mpx_last_use().lock().unwrap().remove(cursor_id);
+    release_master_pair(cursor_id);
 }
 
 fn forget_master_pointer_locked(cursor_id: &str) {
@@ -1061,6 +1171,42 @@ fn with_server_grabbed<T>(
     }
 }
 
+#[derive(Debug)]
+pub(crate) struct WorkInputCapacity;
+
+impl std::fmt::Display for WorkInputCapacity {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(
+            "The Xorg device table is full. Input can be retried when a work seat is released.",
+        )
+    }
+}
+
+impl std::error::Error for WorkInputCapacity {}
+
+fn check_work_input_capacity(
+    display: *mut x11::xlib::Display,
+    required_slots: usize,
+) -> Result<()> {
+    if std::env::var_os("CUA_WORK_INPUT").as_deref() != Some(std::ffi::OsStr::new("1")) {
+        return Ok(());
+    }
+    // Xorg include/misc.h has MAXDEVICES=256, and dix/devices.c reserves
+    // device IDs 0 and 1. Match a different VM server build via its service environment.
+    let slots = std::env::var("CUA_XORG_DEVICE_SLOTS")
+        .ok()
+        .and_then(|value| value.parse::<usize>().ok())
+        .unwrap_or(256 - 2);
+    if xi2_query_devices(display)?
+        .len()
+        .saturating_add(required_slots)
+        > slots
+    {
+        return Err(WorkInputCapacity.into());
+    }
+    Ok(())
+}
+
 /// Take a free master pair (or one whose holder is provably gone) and mark it
 /// as ours; add a new pair named `base` only when none can be taken.
 fn claim_master_pair(display: *mut x11::xlib::Display, base: &str) -> Result<ClaimedPair> {
@@ -1094,6 +1240,9 @@ fn claim_master_pair(display: *mut x11::xlib::Display, base: &str) -> Result<Cla
             }
         }
 
+        // XIAddMaster takes two masters and two XTEST slaves; the work
+        // keyboard still has to attach after the uinput pointer already counted.
+        check_work_input_capacity(display, 5)?;
         let mut change = x11::xinput2::XIAnyHierarchyChangeInfo::default();
         let name = CString::new(base)?;
         unsafe {
@@ -1218,11 +1367,13 @@ fn create_uinput_pointer(name: &str) -> Result<VirtualDevice> {
         rel_axes.insert(RelativeAxisType::REL_WHEEL);
         rel_axes.insert(RelativeAxisType::REL_HWHEEL);
 
-        Ok(evdev::uinput::VirtualDeviceBuilder::new()?
-            .name(name)
-            .with_keys(&keys)?
-            .with_relative_axes(&rel_axes)?
-            .build()?)
+        Ok(
+            with_uinput_access(evdev::uinput::VirtualDeviceBuilder::new)?
+                .name(name)
+                .with_keys(&keys)?
+                .with_relative_axes(&rel_axes)?
+                .build()?,
+        )
     })
 }
 
@@ -1324,6 +1475,69 @@ fn set_flat_pointer_accel(display: *mut x11::xlib::Display, slave_pointer_id: i3
         }
         x11::xlib::XFree(data as *mut _);
     }
+}
+
+pub(crate) fn work_keyboard_text(
+    cursor_id: &str,
+    pid: u32,
+    window: u64,
+    text: &str,
+    pacing: TypePacing,
+    grab_focus: impl FnOnce() -> Result<()>,
+) -> Result<KeyboardDeliveryReport> {
+    work_keyboard_operation(cursor_id, pid, grab_focus, || {
+        mpx_keyboard::keyboard_text_locked(cursor_id, window, text, pacing)
+    })
+}
+
+pub(crate) fn work_keyboard_key(
+    cursor_id: &str,
+    pid: u32,
+    window: u64,
+    key: &str,
+    modifiers: &[&str],
+    grab_focus: impl FnOnce() -> Result<()>,
+) -> Result<KeyboardDeliveryReport> {
+    work_keyboard_operation(cursor_id, pid, grab_focus, || {
+        mpx_keyboard::keyboard_key_locked(cursor_id, window, key, modifiers)
+    })
+}
+
+fn work_keyboard_operation(
+    cursor_id: &str,
+    pid: u32,
+    grab_focus: impl FnOnce() -> Result<()>,
+    deliver: impl FnOnce() -> Result<KeyboardDeliveryReport>,
+) -> Result<KeyboardDeliveryReport> {
+    // The snapshot and restore can affect other windows of the same process.
+    // Keep both, GrabFocus, and native delivery in the same MPX operation.
+    let _operation = mpx_op_guard(cursor_id);
+    let (mut report, guard) = focus_guard::guarded(Some(pid), || {
+        grab_focus()?;
+        deliver()
+    })?;
+    report.focus_guard = guard;
+    Ok(report)
+}
+
+pub(crate) fn move_work_pointer(cursor_id: &str, x: i32, y: i32) -> Result<()> {
+    move_work_pointer_with(cursor_id, x, y, ensure_master_pointer, |ids, x, y| {
+        let display = open_display()?;
+        let result = warp_master_pointer(display, ids, x, y);
+        unsafe { x11::xlib::XCloseDisplay(display) };
+        result
+    })
+}
+
+fn move_work_pointer_with(
+    cursor_id: &str,
+    x: i32,
+    y: i32,
+    pointer: impl FnOnce(&str) -> Result<MasterPointerIds>,
+    warp: impl FnOnce(MasterPointerIds, i32, i32) -> Result<()>,
+) -> Result<()> {
+    let _operation = mpx_op_guard(cursor_id);
+    warp(pointer(cursor_id)?, x, y)
 }
 
 fn warp_master_pointer(
@@ -6485,5 +6699,110 @@ mod mpx_pool_tests {
             offenders.is_empty(),
             "XI2 master removal crashes Qt 6.5+ apps (#7325): {offenders:?}"
         );
+    }
+}
+
+#[cfg(test)]
+mod work_input_tests {
+    use super::*;
+    use std::cell::Cell;
+
+    #[test]
+    fn work_input_start_and_cleanup_use_the_work_identity() {
+        let session = "work-input-start-test";
+        let attached = Cell::new(false);
+        start_work_input_with(
+            session,
+            None,
+            |id| {
+                assert_eq!(id, session);
+                assert!(MPX_OP_LOCK.try_lock().is_err());
+                attached.set(true);
+                Ok(())
+            },
+            |id| {
+                assert_eq!(id, session);
+                assert!(attached.get());
+                true
+            },
+            |_| panic!("a successful start must retain the devices"),
+        )
+        .unwrap();
+
+        assert_eq!(work_input_name(session), Some(None));
+        assert!(mpx_last_use().lock().unwrap().contains_key(session));
+        forget_master_pointer(session);
+        assert_eq!(work_input_name(session), None);
+        assert!(!mpx_last_use().lock().unwrap().contains_key(session));
+    }
+
+    #[test]
+    fn work_input_start_releases_devices_if_the_session_ends_before_attach_completes() {
+        let session = "work-input-ended-test";
+        let released = Cell::new(false);
+        let result = start_work_input_with(
+            session,
+            Some("Find the train".into()),
+            |_| Ok(()),
+            |_| false,
+            |id| {
+                assert_eq!(id, session);
+                assert!(MPX_OP_LOCK.try_lock().is_err());
+                release_idle_work_input(id);
+                released.set(true);
+            },
+        );
+        assert!(result.is_err());
+        assert!(released.get());
+        assert_eq!(work_input_name(session), None);
+    }
+
+    #[test]
+    fn work_input_move_targets_the_work_master_pointer() {
+        let session = "work-input-move-test";
+        move_work_pointer_with(
+            session,
+            21,
+            34,
+            |id| {
+                assert_eq!(id, session);
+                assert!(MPX_OP_LOCK.try_lock().is_err());
+                Ok(MasterPointerIds {
+                    pointer_id: 17,
+                    keyboard_id: 18,
+                    _slave_pointer_id: 19,
+                })
+            },
+            |ids, x, y| {
+                assert_eq!((ids.pointer_id, x, y), (17, 21, 34));
+                assert!(MPX_OP_LOCK.try_lock().is_err());
+                Ok(())
+            },
+        )
+        .unwrap();
+        forget_master_pointer(session);
+    }
+
+    #[test]
+    fn work_input_keyboard_holds_the_operation_through_focus_and_delivery() {
+        let session = "work-input-focus-test";
+        let focused = Cell::new(false);
+        let delivery_error = work_keyboard_operation(
+            session,
+            std::process::id(),
+            || {
+                assert!(MPX_OP_LOCK.try_lock().is_err());
+                focused.set(true);
+                Ok(())
+            },
+            || {
+                assert!(focused.get());
+                assert!(MPX_OP_LOCK.try_lock().is_err());
+                bail!("stand-in delivery refused")
+            },
+        )
+        .unwrap_err();
+        assert_eq!(delivery_error.to_string(), "stand-in delivery refused");
+        forget_master_pointer(session);
     }
 }

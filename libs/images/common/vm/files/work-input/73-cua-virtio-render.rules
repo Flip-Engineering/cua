@@ -1,0 +1,2 @@
+# Only grant a render node on an actual guest virtio_gpu device, not a card node.
+SUBSYSTEM=="drm", KERNEL=="renderD*", SUBSYSTEMS=="virtio", DRIVERS=="virtio_gpu", ATTRS{device}=="0x0010", ATTRS{vendor}=="0x1af4", GROUP:="render", MODE:="0660"

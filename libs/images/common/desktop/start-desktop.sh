@@ -9,12 +9,13 @@
 # the three exits, the script exits non-zero so supervisord/systemd restarts
 # the lot instead of leaving a half-alive desktop.
 #
-# Shared by the linux image (Xvfb; cua-spacesd captures and streams the
+# Xorg in the Linux VM is supervised separately by cua-xorg.service.
+# Shared by the linux image (Xvfb or Xorg; cua-spacesd captures and streams the
 # display) and the plain ubuntu-xfce-vnc image (Xvnc, RFB only). Nothing here
 # knows about cua daemons.
 #
 # Environment (all optional):
-#   CUA_X_SERVER       xvfb or xvnc (default xvnc)
+#   CUA_X_SERVER       xvfb, xvnc or xorg (default xvnc)
 #   CUA_DISPLAY        X display, default :1
 #   CUA_RESOLUTION     WxH, default 1280x800
 #   CUA_VNC_PORT       RFB port (xvnc), default 5901
@@ -38,7 +39,9 @@ if [ ! -d "$XDG_RUNTIME_DIR" ]; then
     exit 1
 fi
 
-rm -f "/tmp/.X${N}-lock" "/tmp/.X11-unix/X${N}"
+if [ "$X_SERVER" != xorg ]; then
+    rm -f "/tmp/.X${N}-lock" "/tmp/.X11-unix/X${N}"
+fi
 
 SECURITY_ARGS=(-SecurityTypes None)
 if [ "$X_SERVER" = xvnc ] && [ -n "${VNC_PASSWORD:-}" ]; then
@@ -73,18 +76,22 @@ xvnc)
         -AlwaysShared -AcceptSetDesktopSize=1 \
         -nolisten tcp -desktop "cua" &
     ;;
+xorg)
+    # cua-xorg.service has already verified the display accepts connections.
+    ;;
 *)
-    log "unknown CUA_X_SERVER=$X_SERVER (xvfb or xvnc)"
+    log "unknown CUA_X_SERVER=$X_SERVER (xvfb, xvnc or xorg)"
     exit 1
     ;;
 esac
-PIDS+=($!)
-
-for _ in $(seq 1 100); do
-    [ -S "/tmp/.X11-unix/X${N}" ] && break
-    sleep 0.1
-done
-[ -S "/tmp/.X11-unix/X${N}" ] || { log "$X_SERVER did not create its socket"; exit 1; }
+if [ "$X_SERVER" != xorg ]; then
+    PIDS+=($!)
+    for _ in $(seq 1 100); do
+        [ -S "/tmp/.X11-unix/X${N}" ] && break
+        sleep 0.1
+    done
+    [ -S "/tmp/.X11-unix/X${N}" ] || { log "$X_SERVER did not create its socket"; exit 1; }
+fi
 export DISPLAY="$DISPLAY_NUM"
 
 BUS="$XDG_RUNTIME_DIR/bus"

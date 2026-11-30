@@ -1,5 +1,5 @@
 [Unit]
-Description=X display :1 (Xvfb or Xvnc) + XFCE session for the cua desktop user
+Description=X display :1 (Xvfb, Xvnc or Xorg) + XFCE session for the cua desktop user
 After=systemd-tmpfiles-setup.service dbus.service
 Wants=dbus.service
 

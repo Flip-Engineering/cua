@@ -1,0 +1,9 @@
+[Unit]
+Description=Configure work memory for the Cua VM
+After=local-fs.target swap.target cloud-init.service
+Before=cua-spacesd.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/bin/python3 -I /opt/cua/work-input/configure-memory.py

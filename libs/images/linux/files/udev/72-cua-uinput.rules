@@ -1,0 +1,4 @@
+# Raw injection belongs to a non-login identity. Xorg reads only the virtual
+# event devices on its own seat, without an input group or the console.
+SUBSYSTEM=="misc", KERNEL=="uinput", OWNER:="cua-uinput", GROUP:="root", MODE:="0600"
+SUBSYSTEM=="input", KERNEL=="event*", ATTRS{name}=="CUA *", ENV{ID_SEAT}="seat-cua", OWNER:="cua-xorg", MODE:="0600", TAG+="seat"

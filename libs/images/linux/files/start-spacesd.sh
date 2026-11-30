@@ -81,14 +81,28 @@ else
     token_desc="token set"
 fi
 
-ENV_FILE="${CUA_DESKTOP_RUNTIME_DIR:-/run/cua-desktop}/desktop.env"
-# Up to 60 s, checked every 0.1 s: the desktop writes it about a second
-# after start, and every Space create waits for this daemon.
-for _ in $(seq 1 600); do
-    [ -r "$ENV_FILE" ] && break
-    sleep 0.1
-done
-if [ -r "$ENV_FILE" ]; then set -a; . "$ENV_FILE"; set +a; else export DISPLAY="${CUA_DISPLAY:-:1}"; fi
+if [ "${CUA_WORK_INPUT:-}" = 1 ]; then
+    # This launcher still has the driver's ambient CAP_SETUID. Take the desktop
+    # values from the VM's root-owned configuration and fixed session paths.
+    runtime="${CUA_DESKTOP_RUNTIME_DIR:-/run/cua-desktop}"
+    export DISPLAY="${CUA_DISPLAY:-:1}"
+    export XDG_RUNTIME_DIR="$runtime"
+    export DBUS_SESSION_BUS_ADDRESS="unix:path=$runtime/bus"
+    export GTK_MODULES=gail:atk-bridge GNOME_ACCESSIBILITY=1
+    for _ in $(seq 1 600); do
+        [ -S "$runtime/bus" ] && break
+        sleep 0.1
+    done
+else
+    ENV_FILE="${CUA_DESKTOP_RUNTIME_DIR:-/run/cua-desktop}/desktop.env"
+    # Up to 60 s, checked every 0.1 s: the desktop writes it about a second
+    # after start, and every Space create waits for this daemon.
+    for _ in $(seq 1 600); do
+        [ -r "$ENV_FILE" ] && break
+        sleep 0.1
+    done
+    if [ -r "$ENV_FILE" ]; then set -a; . "$ENV_FILE"; set +a; else export DISPLAY="${CUA_DISPLAY:-:1}"; fi
+fi
 
 echo "[$(date -Iseconds)] starting $BIN on 0.0.0.0:$CUA_ENV_PORT (DISPLAY=$DISPLAY, $token_desc)"
 # shellcheck disable=SC2086  # CUA_SPACESD_ARGS is a flag list

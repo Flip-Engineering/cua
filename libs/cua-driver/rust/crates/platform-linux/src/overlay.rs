@@ -373,6 +373,9 @@ pub fn init(cfg: CursorConfig) {
             use cua_driver_core::cursor_events::{CursorEvent, CursorEventPhase};
             let (session, cmd) = match event {
                 CursorEvent::SetSessionLabel { session, label } => {
+                    let label = crate::input::work_input_name(&session)
+                        .map(Option::unwrap_or_default)
+                        .unwrap_or(label);
                     (session, OverlayCommand::SetSessionLabel(label))
                 }
                 CursorEvent::Action {
