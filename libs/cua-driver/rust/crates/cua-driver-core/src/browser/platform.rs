@@ -484,13 +484,14 @@ pub trait BrowserPlatform: Send + Sync {
     ) -> Result<Option<OwnedEndpoint>, BrowserRefusal>;
 
     /// Attest the exact private-profile endpoint emitted by a browser process
-    /// that core just spawned. The default keeps ordinary exact-pid ownership.
-    /// Platforms with launcher-stub handoffs may override this narrowly; they
-    /// must match `expected_ws_url` and retain the exact listener pid so core
-    /// can promote the live runtime identity.
+    /// that core just spawned. `profile` is the private directory chosen by
+    /// core at launch. The default keeps ordinary exact-pid ownership.
+    /// Overrides must match `expected_ws_url`; launcher handoffs must retain
+    /// the exact listener pid so core can promote the live runtime identity.
     async fn discover_spawned_endpoint(
         &self,
         pid: i64,
+        _profile: &Path,
         expected_ws_url: &str,
     ) -> Result<Option<OwnedEndpoint>, BrowserRefusal> {
         Ok(self

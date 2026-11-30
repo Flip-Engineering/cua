@@ -8,7 +8,7 @@ use std::ffi::c_void;
 use std::future::Future;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::os::windows::process::CommandExt as _;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -2282,6 +2282,7 @@ impl BrowserPlatform for WindowsBrowserPlatform {
     async fn discover_spawned_endpoint(
         &self,
         pid: i64,
+        _profile: &Path,
         expected_ws_url: &str,
     ) -> Result<Option<OwnedEndpoint>, BrowserRefusal> {
         let pid_u32 = u32::try_from(pid).map_err(|_| {

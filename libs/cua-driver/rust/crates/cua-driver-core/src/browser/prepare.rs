@@ -1110,13 +1110,14 @@ async fn wait_for_spawned_endpoint(
 async fn attest_spawned_endpoint(
     engine: &BrowserEngine,
     child_pid: i64,
+    profile: &Path,
     profile_endpoint: OwnedEndpoint,
 ) -> Result<OwnedEndpoint, BrowserRefusal> {
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
         if let Some(live) = engine
             .platform
-            .discover_spawned_endpoint(child_pid, &profile_endpoint.ws_url)
+            .discover_spawned_endpoint(child_pid, profile, &profile_endpoint.ws_url)
             .await?
         {
             if live.http_port == profile_endpoint.http_port
@@ -1355,17 +1356,22 @@ impl BrowserEngine {
         )
         .await
         {
-            Ok(endpoint) => attest_spawned_endpoint(self, i64::from(child.id()), endpoint)
-                .await
-                .and_then(|endpoint| {
-                    // Chromium reads its keychain secret during startup; a
-                    // prompt that showed up just before DevTools answered
-                    // still stops this launch.
-                    match security_prompt_open() {
-                        true => Err(security_prompt_refusal(false)),
-                        false => Ok(endpoint),
-                    }
-                }),
+            Ok(endpoint) => attest_spawned_endpoint(
+                self,
+                i64::from(child.id()),
+                &prepared_profile.path,
+                endpoint,
+            )
+            .await
+            .and_then(|endpoint| {
+                // Chromium reads its keychain secret during startup; a
+                // prompt that showed up just before DevTools answered
+                // still stops this launch.
+                match security_prompt_open() {
+                    true => Err(security_prompt_refusal(false)),
+                    false => Ok(endpoint),
+                }
+            }),
             Err(error) => Err(error),
         };
         let endpoint = match launched {
@@ -2025,7 +2031,8 @@ mod tests {
                 )),
             };
             f.state.lock().unwrap().endpoint_responses = [first, Ok(Some(endpoint.clone()))].into();
-            let result = attest_spawned_endpoint(&f.engine, 1, endpoint.clone()).await;
+            let result =
+                attest_spawned_endpoint(&f.engine, 1, Path::new("unused"), endpoint.clone()).await;
             if matches!(case, "missing" | "wrong_url") {
                 assert_eq!(result.unwrap().ws_url, endpoint.ws_url);
                 assert_eq!(f.state.lock().unwrap().endpoint_discovery_count, 2);

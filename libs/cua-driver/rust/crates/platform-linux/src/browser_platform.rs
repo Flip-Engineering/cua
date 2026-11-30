@@ -6,7 +6,7 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -486,10 +486,17 @@ fn user_data_dir_for_pid(pid: i64) -> Result<Option<PathBuf>, BrowserRefusal> {
     Ok(Some(cwd.join(path)))
 }
 
-fn active_port_endpoint(pid: i64) -> Result<Option<OwnedEndpoint>, BrowserRefusal> {
+fn process_active_port_endpoint(pid: i64) -> Result<Option<OwnedEndpoint>, BrowserRefusal> {
     let Some(user_data_dir) = user_data_dir_for_pid(pid)? else {
         return Ok(None);
     };
+    active_port_endpoint(pid, &user_data_dir)
+}
+
+fn active_port_endpoint(
+    pid: i64,
+    user_data_dir: &Path,
+) -> Result<Option<OwnedEndpoint>, BrowserRefusal> {
     let text = match std::fs::read_to_string(user_data_dir.join("DevToolsActivePort")) {
         Ok(text) => text,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -518,7 +525,7 @@ fn active_port_endpoint(pid: i64) -> Result<Option<OwnedEndpoint>, BrowserRefusa
             owner_pid: pid,
             listener_pid: None,
             detail: Some(
-                "exact /proc argv profile port file plus loopback socket inode owner".to_owned(),
+                "exact profile port file plus /proc loopback socket inode owner".to_owned(),
             ),
         },
     }))
@@ -960,12 +967,14 @@ impl BrowserPlatform for LinuxBrowserPlatform {
     async fn discover_spawned_endpoint(
         &self,
         pid: i64,
+        profile: &Path,
         expected_ws_url: &str,
     ) -> Result<Option<OwnedEndpoint>, BrowserRefusal> {
-        // A cold Chromium can publish the private port and start listening
-        // before its UI thread replies to /json/version. The exact profile
-        // endpoint and the process tree's live loopback socket prove ownership.
-        let endpoint = tokio::task::spawn_blocking(move || active_port_endpoint(pid))
+        // Chromium can rewrite /proc argv before its UI replies to /json/version.
+        // Read the directory core created for this process and prove the
+        // listener still belongs to the spawned process tree.
+        let profile = profile.to_owned();
+        let endpoint = tokio::task::spawn_blocking(move || active_port_endpoint(pid, &profile))
             .await
             .map_err(|error| {
                 BrowserRefusal::new(
@@ -980,7 +989,7 @@ impl BrowserPlatform for LinuxBrowserPlatform {
         &self,
         pid: i64,
     ) -> Result<Option<OwnedEndpoint>, BrowserRefusal> {
-        if let Some(endpoint) = active_port_endpoint(pid)? {
+        if let Some(endpoint) = process_active_port_endpoint(pid)? {
             return Ok(Some(endpoint));
         }
         let ports = tokio::task::spawn_blocking(move || loopback_ports_for_pid(pid))
@@ -1028,7 +1037,7 @@ impl BrowserPlatform for LinuxBrowserPlatform {
                 "the approved existing-profile endpoint is not loopback-only",
             ));
         };
-        if let Some(endpoint) = active_port_endpoint(pid)? {
+        if let Some(endpoint) = process_active_port_endpoint(pid)? {
             if endpoint.ws_url != expected_ws_url {
                 return Err(BrowserRefusal::new(
                     BrowserRefusalCode::BrowserEndpointOwnerMismatch,
@@ -1121,7 +1130,7 @@ impl BrowserPlatform for LinuxBrowserPlatform {
 
         let deadline = std::time::Instant::now() + Duration::from_secs(6);
         let endpoint_result = loop {
-            match active_port_endpoint(request.pid) {
+            match process_active_port_endpoint(request.pid) {
                 Ok(Some(endpoint)) => break Ok(endpoint),
                 Ok(None) => {}
                 Err(error) => break Err(error),
@@ -1428,14 +1437,14 @@ mod tests {
     use super::*;
 
     #[tokio::test]
-    async fn spawned_browser_attests_its_private_port_before_http_replies() {
+    async fn spawned_browser_attests_its_private_port_after_rewriting_argv() {
         use std::io::{BufRead, BufReader};
         use std::process::{Command, Stdio};
 
         let profile = tempfile::tempdir().unwrap();
         let python = r#"
 import pathlib, socket, sys
-profile = pathlib.Path(sys.argv[1].split('=', 1)[1])
+profile = pathlib.Path(sys.argv[1])
 with socket.create_server(('127.0.0.1', 0)) as listener:
     port = listener.getsockname()[1]
     path = '/devtools/browser/01234567-89ab-cdef-0123-456789abcdef'
@@ -1446,7 +1455,7 @@ with socket.create_server(('127.0.0.1', 0)) as listener:
 "#;
         let mut child = Command::new("python3")
             .args(["-c", python])
-            .arg(format!("--user-data-dir={}", profile.path().display()))
+            .arg(profile.path())
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .spawn()
@@ -1463,13 +1472,20 @@ with socket.create_server(('127.0.0.1', 0)) as listener:
 
         let platform = LinuxBrowserPlatform::default();
         let owned = platform
-            .discover_spawned_endpoint(pid, &expected)
+            .discover_spawned_endpoint(pid, profile.path(), &expected)
             .await
             .unwrap();
         let wrong = platform
-            .discover_spawned_endpoint(pid, &format!("{expected}-different"))
+            .discover_spawned_endpoint(pid, profile.path(), &format!("{expected}-different"))
             .await
             .unwrap();
+        let mut other_process = Command::new("cat").stdin(Stdio::piped()).spawn().unwrap();
+        let unrelated = platform
+            .discover_spawned_endpoint(i64::from(other_process.id()), profile.path(), &expected)
+            .await
+            .unwrap();
+        drop(other_process.stdin.take());
+        assert!(other_process.wait().unwrap().success());
         drop(child.stdin.take());
         assert!(child.wait().unwrap().success());
 
@@ -1477,6 +1493,7 @@ with socket.create_server(('127.0.0.1', 0)) as listener:
         assert_eq!(owned.ws_url, expected);
         assert_eq!(owned.ownership.owner_pid, pid);
         assert!(wrong.is_none());
+        assert!(unrelated.is_none());
     }
 
     #[test]
