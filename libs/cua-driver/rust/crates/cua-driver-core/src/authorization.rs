@@ -942,6 +942,7 @@ pub fn advertised_risk_for(tool: &str) -> RiskAssessment {
         | "bring_to_front"
         | "set_window_frame"
         | "start_session"
+        | "start_work_input"
         | "end_session"
         | "set_agent_cursor_enabled"
         | "set_agent_cursor_motion"
@@ -1500,6 +1501,15 @@ mod tests {
         assert_eq!(
             advertised_risk_for("create_a_computer").class,
             RiskClass::Unclassified
+        );
+    }
+
+    #[test]
+    fn work_input_start_has_reviewed_session_authority() {
+        assert_eq!(advertised_risk_for("start_work_input").class, RiskClass::R1);
+        assert_eq!(
+            crate::tool::default_capabilities_for("start_work_input"),
+            ["session.lifecycle.start"]
         );
     }
 

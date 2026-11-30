@@ -981,6 +981,8 @@ pub fn default_capabilities_for(tool_name: &str) -> Vec<String> {
         "get_config" => &["system.config.read"],
         "set_config" => &["system.config.write"],
 
+        "start_work_input" => &["session.lifecycle.start"],
+
         // ── agent cursor ─────────────────────────────────────────────
         "set_agent_cursor_enabled" => &["agent_cursor.set_enabled"],
         "set_agent_cursor_motion" => &["agent_cursor.set_motion"],
@@ -7684,6 +7686,7 @@ mod capability_tests {
         "set_config",
         // sessions
         "start_session",
+        "start_work_input",
         "get_session",
         "list_sessions",
         "end_session",
