@@ -665,10 +665,6 @@ mod tests {
                     "restore_frontmost_app",
                     "not implemented: a foreground attachment leaves the browser in front",
                 ),
-                (
-                    "discover_spawned_endpoint",
-                    "the spawned browser owns its listener; launcher handoff is Windows-only",
-                ),
             ],
         ),
         (
