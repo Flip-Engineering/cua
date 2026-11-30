@@ -4,6 +4,9 @@
 use async_trait::async_trait;
 use cua_driver_contract::MoveCursorInput;
 use cua_driver_core::{
+    action_record::{
+        ActionEffect, ActionExecutionRecord, ActionTransport, ActualDelivery, RequestedDelivery,
+    },
     protocol::ToolResult,
     tool::{Tool, ToolDef},
     tool_args::parse_typed_projection,
@@ -24,6 +27,18 @@ pub struct MoveCursorTool {
 }
 
 static MCURSOR_DEF: std::sync::OnceLock<ToolDef> = std::sync::OnceLock::new();
+
+fn work_pointer_result(x: f64, y: f64) -> ToolResult {
+    let record = ActionExecutionRecord::builder(
+        ActionEffect::Unverifiable,
+        ActionTransport::LinuxX11MpxUinput,
+        RequestedDelivery::Background,
+    )
+    .actual_delivery(ActualDelivery::Background)
+    .build()
+    .expect("work pointer move has a valid action record");
+    ToolResult::text(format!("Moved this work's pointer to ({x}, {y}).")).with_action_record(record)
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum CursorControlScope {
@@ -135,10 +150,7 @@ impl MoveCursorTool {
         match result {
             Ok(Ok(())) => {
                 reveal_pointer_action_for(&self.state, cursor, x, y, false).await;
-                ToolResult::text(format!("Moved this work's pointer to ({x}, {y})."))
-                    .with_structured(json!({
-                        "path": "linux_x11_mpx_uinput", "x": x, "y": y, "effect": "unverifiable"
-                    }))
+                work_pointer_result(x, y)
             }
             Ok(Err(error)) => input_error_result(error),
             Err(error) => ToolResult::error(format!("Task error: {error}")),
@@ -354,6 +366,26 @@ mod window_hover_result_tests {
 mod session_cursor_target_tests {
     use super::{cursor_control_scope, reveal_pointer_action_for, CursorControlScope, ToolState};
     use serde_json::json;
+
+    #[test]
+    fn work_input_pointer_move_records_its_transport_and_delivery() {
+        use cua_driver_core::action_record::{
+            ActionEffect, ActionTransport, ActualDelivery, RequestedDelivery,
+        };
+
+        let result = super::work_pointer_result(123.0, 456.0);
+        let record = result
+            .action_record
+            .expect("work pointer move records its action");
+        assert_eq!(record.effect, ActionEffect::Unverifiable);
+        assert_eq!(record.transport, ActionTransport::LinuxX11MpxUinput);
+        assert_eq!(record.requested_delivery, RequestedDelivery::Background);
+        assert_eq!(record.actual_delivery, Some(ActualDelivery::Background));
+        assert_eq!(
+            record.public_result().unwrap().route,
+            cua_driver_contract::ActionRoute::GlobalInput
+        );
+    }
 
     #[test]
     fn real_pointer_control_requires_explicit_desktop_scope() {
