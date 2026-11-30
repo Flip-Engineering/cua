@@ -957,6 +957,25 @@ impl BrowserPlatform for LinuxBrowserPlatform {
         Ok(None)
     }
 
+    async fn discover_spawned_endpoint(
+        &self,
+        pid: i64,
+        expected_ws_url: &str,
+    ) -> Result<Option<OwnedEndpoint>, BrowserRefusal> {
+        // A cold Chromium can publish the private port and start listening
+        // before its UI thread replies to /json/version. The exact profile
+        // endpoint and the process tree's live loopback socket prove ownership.
+        let endpoint = tokio::task::spawn_blocking(move || active_port_endpoint(pid))
+            .await
+            .map_err(|error| {
+                BrowserRefusal::new(
+                    BrowserRefusalCode::BrowserRouteUnavailable,
+                    format!("listener inspection task failed: {error}"),
+                )
+            })??;
+        Ok(endpoint.filter(|endpoint| endpoint.ws_url == expected_ws_url))
+    }
+
     async fn discover_existing_profile_endpoint(
         &self,
         pid: i64,
@@ -1407,6 +1426,58 @@ impl BrowserPlatform for LinuxBrowserPlatform {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn spawned_browser_attests_its_private_port_before_http_replies() {
+        use std::io::{BufRead, BufReader};
+        use std::process::{Command, Stdio};
+
+        let profile = tempfile::tempdir().unwrap();
+        let python = r#"
+import pathlib, socket, sys
+profile = pathlib.Path(sys.argv[1].split('=', 1)[1])
+with socket.create_server(('127.0.0.1', 0)) as listener:
+    port = listener.getsockname()[1]
+    path = '/devtools/browser/01234567-89ab-cdef-0123-456789abcdef'
+    (profile / 'DevToolsActivePort').write_text(f'{port}\n{path}\n')
+    print(port, flush=True)
+    # Keep the listener open without answering HTTP until the parent closes stdin.
+    sys.stdin.read()
+"#;
+        let mut child = Command::new("python3")
+            .args(["-c", python])
+            .arg(format!("--user-data-dir={}", profile.path().display()))
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+
+        let mut port = String::new();
+        BufReader::new(child.stdout.take().unwrap())
+            .read_line(&mut port)
+            .unwrap();
+        let port: u16 = port.trim().parse().unwrap();
+        let pid = i64::from(child.id());
+        let expected =
+            format!("ws://127.0.0.1:{port}/devtools/browser/01234567-89ab-cdef-0123-456789abcdef");
+
+        let platform = LinuxBrowserPlatform::default();
+        let owned = platform
+            .discover_spawned_endpoint(pid, &expected)
+            .await
+            .unwrap();
+        let wrong = platform
+            .discover_spawned_endpoint(pid, &format!("{expected}-different"))
+            .await
+            .unwrap();
+        drop(child.stdin.take());
+        assert!(child.wait().unwrap().success());
+
+        let owned = owned.expect("the exact private endpoint belongs to the spawned process");
+        assert_eq!(owned.ws_url, expected);
+        assert_eq!(owned.ownership.owner_pid, pid);
+        assert!(wrong.is_none());
+    }
 
     #[test]
     fn default_user_data_dir_follows_the_browser_process_config_home() {
