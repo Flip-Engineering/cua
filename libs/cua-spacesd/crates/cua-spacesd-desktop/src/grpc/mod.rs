@@ -517,9 +517,9 @@ impl ServiceProvider for DesktopServiceProvider {
     }
 }
 
-/// The driver tool registry as `/mcp` and the Driver service see it: input
-/// tools announce themselves to presence (pointer ownership, probe idle
-/// gating) and hold the pointer lock while they run.
+/// The driver tool registry as `/mcp` and the Driver service see it. Tools
+/// that use physical input announce it to presence and hold the real pointer
+/// lock while they run.
 struct InputTools {
     inner: Arc<dyn cua_driver_core::server::ToolProvider>,
     activity: Arc<cua_spacesd_session::input_activity::InputActivity>,
@@ -573,13 +573,15 @@ pub(crate) fn agent_cursor_event(event: &cua_driver_core::cursor_hook::CursorHoo
         == cua_driver_core::agent_cursor::InputOrigin::Agent
 }
 
-/// Whether a driver tool injects input (so it must not overlap a probe).
-pub(crate) fn injects_input(tool: &str) -> bool {
+/// Whether a driver tool uses the real pointer or keyboard and must wait for a probe.
+fn injects_physical_input(tool: &str) -> bool {
     const INPUT: &[&str] = &[
         "click", "type", "press", "key", "scroll", "drag", "move", "mouse", "hotkey",
     ];
     let tool = tool.to_ascii_lowercase();
-    INPUT.iter().any(|word| tool.contains(word))
+    // Browser typing uses the Input domain of an exactly bound CDP tab.
+    // It cannot move the real pointer or use the desktop keyboard.
+    tool != "browser_type" && INPUT.iter().any(|word| tool.contains(word))
 }
 
 #[tonic::async_trait]
@@ -593,7 +595,7 @@ impl cua_driver_core::server::ToolProvider for InputTools {
         name: &str,
         arguments: serde_json::Value,
     ) -> Result<serde_json::Value, String> {
-        if !injects_input(name) {
+        if !injects_physical_input(name) {
             return self.inner.invoke_tool(name, arguments).await;
         }
         let session = arguments["_session_id"].as_str().unwrap_or("default");
@@ -763,3 +765,58 @@ pub(crate) fn random_id(prefix: &str) -> String {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod input_tools_tests {
+    use super::*;
+    use cua_driver_core::server::ToolProvider;
+
+    struct ImmediateToolProvider;
+
+    #[tonic::async_trait]
+    impl ToolProvider for ImmediateToolProvider {
+        fn tools_list(&self) -> serde_json::Value {
+            serde_json::json!({"tools": []})
+        }
+
+        async fn invoke_tool(
+            &self,
+            name: &str,
+            _arguments: serde_json::Value,
+        ) -> Result<serde_json::Value, String> {
+            Ok(serde_json::json!(name))
+        }
+    }
+
+    #[tokio::test]
+    async fn trusted_browser_type_runs_while_native_input_holds_the_pointer() {
+        let activity = cua_spacesd_session::input_activity::InputActivity::new();
+        let tools = InputTools {
+            inner: Arc::new(ImmediateToolProvider),
+            activity: activity.clone(),
+        };
+        let native = activity.announce("native-work").acquire().await;
+        let arguments = serde_json::json!({"_session_id": "browser-work", "mode": "keystrokes"});
+
+        let browser_result = tokio::select! {
+            biased;
+            result = tools.invoke_tool("browser_type", arguments) => Some(result.unwrap()),
+            _ = std::future::ready(()) => None,
+        };
+        assert_eq!(browser_result, Some(serde_json::json!("browser_type")));
+        assert_eq!(activity.pending(), 1);
+        assert!(activity.last().is_none());
+
+        let native_result = tokio::select! {
+            biased;
+            result = tools.invoke_tool("type_text", serde_json::json!({})) => Some(result.unwrap()),
+            _ = std::future::ready(()) => None,
+        };
+        assert!(
+            native_result.is_none(),
+            "physical input still waits for the pointer"
+        );
+        drop(native);
+        assert_eq!(activity.last().unwrap().principal, "native-work");
+    }
+}
