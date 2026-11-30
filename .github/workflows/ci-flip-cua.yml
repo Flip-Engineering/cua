@@ -1,0 +1,88 @@
+name: "CI: Flip Cua tests"
+
+on:
+  pull_request:
+    paths:
+      - "libs/cua-driver/rust/**"
+      - "libs/cua/**"
+      - "libs/cua-spacesd/**"
+      - ".github/workflows/ci-flip-cua.yml"
+      - ".github/flip-active-workflows.txt"
+      - ".github/scripts/check_flip_actions.py"
+      - ".github/scripts/tests/test_check_flip_actions.py"
+  push:
+    branches: [main]
+    paths:
+      - "libs/cua-driver/rust/**"
+      - "libs/cua/**"
+      - "libs/cua-spacesd/**"
+      - ".github/workflows/ci-flip-cua.yml"
+      - ".github/flip-active-workflows.txt"
+      - ".github/scripts/check_flip_actions.py"
+      - ".github/scripts/tests/test_check_flip_actions.py"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: flip-cua-tests-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  tests:
+    # Self-hosted runners must only execute code from this repository's branches.
+    if: github.repository == 'Flip-Engineering/cua' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
+    runs-on:
+      group: baton2-native-homelab
+      labels: [self-hosted, Linux, X64, baton2-native-linux-x64]
+    container: ubuntu:24.04
+    timeout-minutes: 90
+    defaults:
+      run:
+        shell: bash
+    env:
+      CARGO_BUILD_JOBS: "4"
+      CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+      CUA_TELEMETRY: "0"
+      DO_NOT_TRACK: "1"
+    steps:
+      - name: Set test scratch paths
+        run: |
+          {
+            printf 'CARGO_TARGET_DIR=%s/flip-cua-target\n' "$RUNNER_TEMP"
+            printf 'TMPDIR=%s\n' "$RUNNER_TEMP"
+          } >> "$GITHUB_ENV"
+      - name: Install Linux build dependencies
+        env:
+          DEBIAN_FRONTEND: noninteractive
+        run: |
+          apt-get -o Acquire::Retries=3 update
+          apt-get -o Acquire::Retries=3 install -y --no-install-recommends \
+            build-essential ca-certificates clang cmake curl git perl pkg-config python3 unzip \
+            libssl-dev libx11-dev libx11-xcb-dev libxcb1-dev libxext-dev libxi-dev libxtst-dev \
+            libxrandr-dev libxfixes-dev libxdamage-dev libxkbcommon-dev libxkbcommon-x11-dev \
+            libwayland-dev libdbus-1-dev libudev-dev libpipewire-0.3-dev libspa-0.2-dev libei-dev \
+            xauth xvfb
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          persist-credentials: false
+      - name: Check the fork's test runner policy
+        run: |
+          python3 .github/scripts/check_flip_actions.py static
+          python3 -m unittest discover -s .github/scripts/tests -p test_check_flip_actions.py
+      - uses: dtolnay/rust-toolchain@4716b85f2fac3e324e64fa2810f6b5c3905760a5 # 1.97.1
+      - uses: ./.github/actions/setup-protoc
+      - name: Test the driver and cursor crates
+        working-directory: libs/cua-driver/rust
+        run: cargo test --locked --no-fail-fast -p cua-driver -p cua-driver-core -p platform-linux -p cursor-overlay -p cursor-theme-cli
+      - name: Test the sandbox, VMM and Spaces crates
+        working-directory: libs/cua
+        run: cargo test --locked --no-fail-fast -p cua-sandbox-core -p cua-vmm -p cua-spaces
+      - name: Test the guest daemon
+        working-directory: libs/cua-spacesd
+        run: cargo test --locked --no-fail-fast -p cua-spacesd -p cua-spacesd-server -p cua-spacesd-session
+      - name: Give the work folder back to the runner's user
+        if: always()
+        run: chown -hR "$(stat -c %u:%g "$RUNNER_WORKSPACE")" "$GITHUB_WORKSPACE" "$RUNNER_TEMP"
