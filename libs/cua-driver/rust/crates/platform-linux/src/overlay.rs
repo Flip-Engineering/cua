@@ -2010,6 +2010,9 @@ const X11_CURSOR_TILE_MARGIN: f64 = 64.0;
 #[cfg(target_os = "linux")]
 const X11_BADGED_CURSOR_HORIZONTAL_MARGIN: f64 =
     cursor_overlay::session_badge_extents().horizontal as f64 + 2.0;
+#[cfg(target_os = "linux")]
+const X11_BADGE_GLOW_MARGIN: f32 =
+    cursor_overlay::session_badge_extents().horizontal - cursor_overlay::BADGE_MAX_WIDTH / 2.0;
 
 #[cfg(target_os = "linux")]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -2707,15 +2710,6 @@ impl X11BackdropCache {
     }
 }
 
-#[cfg(target_os = "linux")]
-fn cursor_tile_bounds(
-    core: &RenderStateCore,
-    screen_width: u32,
-    screen_height: u32,
-) -> Option<X11TileBounds> {
-    cursor_tile_bounds_with_effects(core, screen_width, screen_height, core.effect_bounds())
-}
-
 /// The cursor tile grown to cover this frame's motion effects (trail, glow,
 /// magnet target glow, click ripple), which `paint_cursor` draws into the same
 /// pixmap and which can reach far past the 128 px cursor tile. Stale effect
@@ -2728,6 +2722,7 @@ fn cursor_tile_bounds_with_effects(
     screen_width: u32,
     screen_height: u32,
     effect: Option<[f64; 4]>,
+    badge: Option<&cursor_overlay::SessionBadgeLayout>,
 ) -> Option<X11TileBounds> {
     if !core.is_revealed() {
         return None;
@@ -2744,28 +2739,26 @@ fn cursor_tile_bounds_with_effects(
     let top = (core.pos.1 - X11_CURSOR_TILE_MARGIN).floor() as i32;
     let right = (core.pos.0 + horizontal_margin).ceil() as i32;
     let bottom = (core.pos.1 + X11_CURSOR_TILE_MARGIN).ceil() as i32;
-    let (left, top, right, bottom) = match effect {
-        Some([x, y, w, h])
-            if x.is_finite()
-                && y.is_finite()
-                && w.is_finite()
-                && h.is_finite()
-                && w > 0.0
-                && h > 0.0 =>
-        {
+    let badge = badge.map(|badge| {
+        let glow = X11_BADGE_GLOW_MARGIN;
+        [
+            f64::from(badge.rect.left() - glow),
+            f64::from(badge.rect.top() - glow),
+            f64::from(badge.rect.width() + glow * 2.0),
+            f64::from(badge.rect.height() + glow * 2.0),
+        ]
+    });
+    let (mut left, mut top, mut right, mut bottom) = (left, top, right, bottom);
+    for [x, y, w, h] in [effect, badge].into_iter().flatten() {
+        if x.is_finite() && y.is_finite() && w.is_finite() && h.is_finite() && w > 0.0 && h > 0.0 {
             // Clamp before the cast so an off-screen effect cannot saturate
             // into a bogus union.
-            let clamp_x = |v: f64| v.clamp(0.0, f64::from(screen_width));
-            let clamp_y = |v: f64| v.clamp(0.0, f64::from(screen_height));
-            (
-                left.min(clamp_x(x.floor()) as i32),
-                top.min(clamp_y(y.floor()) as i32),
-                right.max(clamp_x((x + w).ceil()) as i32),
-                bottom.max(clamp_y((y + h).ceil()) as i32),
-            )
+            left = left.min(x.floor().clamp(0.0, f64::from(screen_width)) as i32);
+            top = top.min(y.floor().clamp(0.0, f64::from(screen_height)) as i32);
+            right = right.max((x + w).ceil().clamp(0.0, f64::from(screen_width)) as i32);
+            bottom = bottom.max((y + h).ceil().clamp(0.0, f64::from(screen_height)) as i32);
         }
-        _ => (left, top, right, bottom),
-    };
+    }
 
     let left = left.clamp(0, screen_width);
     let top = top.clamp(0, screen_height);
@@ -2784,13 +2777,76 @@ fn cursor_tile_bounds_with_effects(
 }
 
 #[cfg(target_os = "linux")]
+fn x11_badge_layout(
+    core: &RenderStateCore,
+    screen: &X11Screen,
+) -> Option<cursor_overlay::SessionBadgeLayout> {
+    if !core.is_revealed() || core.pinned_target_off_workspace {
+        return None;
+    }
+    cursor_overlay::session_badge_layout(core.session_badge_input(
+        (core.pos.0 as f32, core.pos.1 as f32),
+        1.0,
+        Some((screen.scr_w as f32, screen.scr_h as f32)),
+    ))
+}
+
+#[cfg(target_os = "linux")]
+fn x11_badge_in_tile(
+    layout: &cursor_overlay::SessionBadgeLayout,
+    tile: X11TileBounds,
+) -> Option<cursor_overlay::SessionBadgeLayout> {
+    let origin = (f32::from(tile.x), f32::from(tile.y));
+    let translate = |rect: tiny_skia::Rect| {
+        tiny_skia::Rect::from_xywh(
+            rect.x() - origin.0,
+            rect.y() - origin.1,
+            rect.width(),
+            rect.height(),
+        )
+    };
+    let rect = translate(layout.rect)?;
+    let glow = X11_BADGE_GLOW_MARGIN;
+    if rect.right() + glow <= 0.0
+        || rect.bottom() + glow <= 0.0
+        || rect.left() - glow >= f32::from(tile.width)
+        || rect.top() - glow >= f32::from(tile.height)
+    {
+        return None;
+    }
+    let mut local = layout.clone();
+    local.rect = rect;
+    if let Some(label) = &mut local.label {
+        label.origin.0 -= origin.0;
+        label.origin.1 -= origin.1;
+    }
+    for chip in [&mut local.delivery_chip, &mut local.target_chip]
+        .into_iter()
+        .flatten()
+    {
+        chip.rect = translate(chip.rect)?;
+    }
+    Some(local)
+}
+
+#[cfg(target_os = "linux")]
 fn render_x11_tiles(map: &RenderMap) -> Vec<X11PaintTile> {
     let mut bounds = Vec::new();
+    let mut cursors = Vec::new();
     for rs in map.cursors.values() {
-        if let Some(tile) = cursor_tile_bounds(&rs.core, map.platform.scr_w, map.platform.scr_h) {
+        let screen = &map.platform;
+        let badge = x11_badge_layout(&rs.core, screen);
+        if let Some(tile) = cursor_tile_bounds_with_effects(
+            &rs.core,
+            screen.scr_w,
+            screen.scr_h,
+            rs.core.effect_bounds(),
+            badge.as_ref(),
+        ) {
             if !bounds.contains(&tile) {
                 bounds.push(tile);
             }
+            cursors.push((&rs.core, badge));
         }
     }
 
@@ -2798,20 +2854,30 @@ fn render_x11_tiles(map: &RenderMap) -> Vec<X11PaintTile> {
         .into_iter()
         .filter_map(|bounds| {
             let mut pixmap = tiny_skia::Pixmap::new(bounds.width.into(), bounds.height.into())?;
-            // Paint every cursor into every intersecting tile. tiny-skia clips
-            // automatically, so overlapping cursor tiles carry the same
-            // composite pixels regardless of upload order — and identical
-            // backdrops, because every root read for a frame is issued before
-            // any upload.
-            for rs in map.cursors.values() {
-                cursor_overlay::paint_cursor(
+            // Every tile paints the same screen-space composition. A tile
+            // clips pixels at its edge without repositioning another cursor's
+            // name at that edge.
+            for (core, badge) in &cursors {
+                cursor_overlay::render_state::paint_cursor_with_badge(
                     &mut pixmap,
-                    &rs.core,
+                    core,
                     f64::from(bounds.x),
                     f64::from(bounds.y),
                     None,
                     1.0,
+                    false,
                 );
+                if let Some(badge) = badge
+                    .as_ref()
+                    .and_then(|badge| x11_badge_in_tile(badge, bounds))
+                {
+                    cursor_overlay::paint_session_badge(
+                        &mut pixmap,
+                        &badge,
+                        cursor_overlay::session_fill_rgba(&core.cfg.cursor_id),
+                        core.idle_alpha as f32,
+                    );
+                }
             }
             Some(X11PaintTile { bounds, pixmap })
         })
@@ -5927,6 +5993,7 @@ mod tests {
             1920,
             1080,
             Some([700.5, 300.25, 320.0, 210.0]),
+            None,
         )
         .unwrap();
         assert_eq!(
@@ -5945,6 +6012,7 @@ mod tests {
             1920,
             1080,
             Some([-50.0, 400.0, 2100.0, 900.0]),
+            None,
         )
         .unwrap();
         assert_eq!(
@@ -5960,8 +6028,8 @@ mod tests {
         // Degenerate or non-finite effect rects leave the cursor tile alone.
         for bogus in [[f64::NAN, 0.0, 10.0, 10.0], [990.0, 490.0, 0.0, 0.0]] {
             assert_eq!(
-                cursor_tile_bounds_with_effects(&cursor.core, 1920, 1080, Some(bogus)),
-                cursor_tile_bounds_with_effects(&cursor.core, 1920, 1080, None)
+                cursor_tile_bounds_with_effects(&cursor.core, 1920, 1080, Some(bogus), None),
+                cursor_tile_bounds_with_effects(&cursor.core, 1920, 1080, None, None)
             );
         }
 
@@ -5971,7 +6039,8 @@ mod tests {
             &cursor.core,
             1920,
             1080,
-            Some([0.0, 0.0, 100.0, 100.0])
+            Some([0.0, 0.0, 100.0, 100.0]),
+            None,
         )
         .is_none());
     }
@@ -6012,6 +6081,38 @@ mod tests {
                 .map(|tile| tile.pixmap.data().len())
                 .sum::<usize>(),
             2 * 128 * 128 * 4
+        );
+    }
+
+    #[test]
+    fn work_cursor_tiles_keep_separated_badges_with_their_own_cursor() {
+        let mut map = default_render_map();
+        map.platform.scr_w = 1280;
+        map.platform.scr_h = 800;
+        let cursor = map.cursors.get_mut("default").unwrap();
+        cursor.core.pos = (230.0, 270.0);
+        cursor.core.placed = true;
+        cursor.core.badge_mode_override = Some(cursor_overlay::BadgeMode::Verbose);
+        cursor.apply_command(OverlayCommand::SetSessionLabel("First work".to_owned()));
+        let first_only = render_x11_tiles(&map);
+        assert_eq!(first_only.len(), 1);
+
+        let mut other = map.state_for_key("other");
+        other.core.pos = (900.0, 270.0);
+        other.core.placed = true;
+        other.core.badge_mode_override = Some(cursor_overlay::BadgeMode::Verbose);
+        other.apply_command(OverlayCommand::SetSessionLabel("Second work".to_owned()));
+        map.cursors.insert("other".to_owned(), other);
+
+        let both = render_x11_tiles(&map);
+        assert_eq!(both.len(), 2);
+        let first = both
+            .iter()
+            .find(|tile| tile.bounds == first_only[0].bounds)
+            .unwrap();
+        assert!(
+            first.pixmap.data() == first_only[0].pixmap.data(),
+            "a separate work must not change the first cursor's badge pixels"
         );
     }
 
