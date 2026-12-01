@@ -27,6 +27,12 @@ use crate::{Result, VmmError};
 pub struct Sid(String);
 
 impl Sid {
+    pub fn parse(text: &str) -> Result<Self> {
+        let sid = Self(text.into());
+        sid.native()?;
+        Ok(sid)
+    }
+
     pub fn lookup(account: &str) -> Result<Self> {
         let account = wide(OsStr::new(account))?;
         let mut sid_len = 0;
@@ -111,6 +117,42 @@ pub fn program_data() -> Result<PathBuf> {
 /// service only the requested file rights and the owner only read access.
 /// A preexisting reparse point or directory with different access is refused.
 pub fn directory(path: &Path, service: Option<(&Sid, bool)>, reader: Option<&Sid>) -> Result<()> {
+    let descriptor = directory_acl(service, reader)?;
+    apply_directory(path, &descriptor)
+}
+
+/// Change only a directory already protected by the previous directory ACL.
+pub fn change_service_access(path: &Path, service: &Sid, writing: bool, grant: bool) -> Result<()> {
+    let restricted = directory_acl(Some((service, writing)), None)?;
+    let admins = directory_acl(None, None)?;
+    let name = wide(path.as_os_str())?;
+    let (old, new) = if grant {
+        (&admins, &restricted)
+    } else {
+        (&restricted, &admins)
+    };
+    if verify_directory(path, &name, new).is_ok() {
+        return Ok(());
+    }
+    verify_directory(path, &name, old)?;
+    let dacl = descriptor_parts(new)?.acl.as_ptr().cast::<ACL>();
+    // SAFETY: both the directory name and DACL are owned buffers.
+    let status = unsafe {
+        SetNamedSecurityInfoW(
+            name.as_ptr(),
+            SE_FILE_OBJECT,
+            DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+            ptr::null_mut(),
+            ptr::null_mut(),
+            dacl,
+            ptr::null(),
+        )
+    };
+    check(status)?;
+    verify_directory(path, &name, new)
+}
+
+fn directory_acl(service: Option<(&Sid, bool)>, reader: Option<&Sid>) -> Result<Local> {
     let mut sddl = "O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)".to_string();
     if let Some((sid, write)) = service {
         let rights = if write { "0x001301bf" } else { "0x001200a9" };
@@ -134,7 +176,10 @@ pub fn directory(path: &Path, service: Option<(&Sid, bool)>, reader: Option<&Sid
     {
         return Err(io::Error::last_os_error().into());
     }
-    let descriptor = Local(descriptor);
+    Ok(Local(descriptor))
+}
+
+fn apply_directory(path: &Path, descriptor: &Local) -> Result<()> {
     let attrs = SECURITY_ATTRIBUTES {
         nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
         lpSecurityDescriptor: descriptor.0,
@@ -148,6 +193,10 @@ pub fn directory(path: &Path, service: Option<(&Sid, bool)>, reader: Option<&Sid
             return Err(error.into());
         }
     }
+    verify_directory(path, &name, descriptor)
+}
+
+fn verify_directory(path: &Path, name: &[u16], descriptor: &Local) -> Result<()> {
     let meta = std::fs::symlink_metadata(path)?;
     if !meta.is_dir() || meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
         return Err(VmmError::invalid(
@@ -170,7 +219,7 @@ pub fn directory(path: &Path, service: Option<(&Sid, bool)>, reader: Option<&Sid
     };
     check(error)?;
     let actual = Local(actual);
-    let expected = descriptor_parts(&descriptor)?;
+    let expected = descriptor_parts(descriptor)?;
     let present = descriptor_parts(&actual)?;
     // SAFETY: both pointers are to SIDs in the live descriptors.
     let same_owner = unsafe { EqualSid(expected.owner, present.owner) } != 0;

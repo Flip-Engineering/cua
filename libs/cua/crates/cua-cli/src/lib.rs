@@ -62,6 +62,8 @@ mod mcp;
 mod member_cmd;
 #[cfg(target_os = "macos")]
 mod migrate_owner;
+#[cfg(windows)]
+mod myflip_hcs;
 mod network_cmd;
 pub mod onboard;
 mod persistent_cmd;
@@ -1806,6 +1808,11 @@ async fn run(cli: Cli, out: &mut dyn Write) -> Result<i32, CuaError> {
         Command::Jobs(a) => return jobs_cmd::jobs(a, json, out).await,
         Command::Computers => return runs::computers(json, out).await,
         Command::Host(cmd) => {
+            #[cfg(windows)]
+            let cmd = match cmd {
+                host::HostCmd::MyflipHcs { action } => return myflip_hcs::run(action).await,
+                other => other,
+            };
             let home = util::cua_home();
             // An uninstall turns off the Spaces this machine provides first
             // (each is on the relay as its own machine), best effort.
@@ -3164,6 +3171,14 @@ fn fallback_notice(n: &cua_spaces::mesh::FallbackNotice) {
 }
 
 pub fn main() {
+    #[cfg(windows)]
+    if let Some(result) = myflip_hcs::maybe_serve() {
+        if let Err(error) = result {
+            eprintln!("{error}");
+            std::process::exit(1);
+        }
+        return;
+    }
     // First, before any thread starts: the helper that forwards a VM's
     // ports into its network namespace joins it (cua_vmm::nsfwd).
     cua_vmm::nsfwd::run_if_asked();

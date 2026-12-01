@@ -41,6 +41,13 @@ impl HostShare {
 
 #[derive(Subcommand, Debug)]
 pub enum HostCmd {
+    /// Set up or undo the dedicated My Flip Hyper-V provider.
+    #[cfg(windows)]
+    #[command(name = "myflip-hcs", hide = true)]
+    MyflipHcs {
+        #[command(subcommand)]
+        action: crate::myflip_hcs::Action,
+    },
     /// Set this computer up for unattended access: install cua-spacesd as
     /// a service that joins the cua.ai relay as your account (default) or
     /// serves on a direct ip:port. By default it
@@ -2976,6 +2983,8 @@ pub async fn run_host_to(
         host = host.with_service_manager(m);
     }
     match cmd {
+        #[cfg(windows)]
+        HostCmd::MyflipHcs { action } => return crate::myflip_hcs::run(action).await,
         HostCmd::Setup {
             relay,
             pair,
