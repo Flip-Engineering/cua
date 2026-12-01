@@ -1,5 +1,7 @@
 //! Recovery state written by the owner migration before touching its VMs.
 
+#![cfg(unix)]
+
 use std::fs::{File, OpenOptions};
 use std::io;
 use std::os::unix::fs::OpenOptionsExt as _;

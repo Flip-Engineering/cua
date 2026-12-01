@@ -21,7 +21,6 @@ pub struct OwnerVm {
     pub recorded_power: PowerState,
 }
 
-#[cfg(unix)]
 mod journal;
 #[cfg(unix)]
 pub use journal::{Journal, Migration, Phase};
