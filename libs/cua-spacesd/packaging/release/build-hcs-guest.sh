@@ -53,7 +53,10 @@ mkdir -p "$stage"
 install -m 0644 "$source_dir/arch/x86/boot/bzImage" "$stage/kernel"
 install -m 0644 "$source_dir/.config" "$stage/kernel.config"
 install -m 0644 "$source_dir/COPYING" "$stage/COPYING.linux"
-install -m 0644 "$(dirname "$0")/../../LICENSE" "$stage/LICENSE.cua"
+for notice in LICENSES/preferred/GPL-2.0 LICENSES/exceptions/Linux-syscall-note; do
+  install -D -m 0644 "$source_dir/$notice" "$stage/$notice"
+done
+install -m 0644 "$(dirname "$0")/../../../../LICENSE.md" "$stage/LICENSE.cua"
 {
   printf 'kernel_tag=%s\nkernel_revision=%s\nkernel_source=%s\n' "$tag" "$revision" "$source_url"
 } > "$stage/BUILD"
@@ -70,5 +73,5 @@ test -s "$stage/initrd.cpio"
 
 name=flip-hcs-guest-x86_64.tar.gz
 tar --sort=name --owner=0 --group=0 --numeric-owner --mtime=@0 \
-  -C "$stage" -czf "$out/$name" BUILD COPYING.linux LICENSE.cua initrd.cpio kernel kernel.config
+  -C "$stage" -czf "$out/$name" BUILD COPYING.linux LICENSE.cua LICENSES initrd.cpio kernel kernel.config
 (cd "$out" && sha256sum "$name" > "$name.sha256")
