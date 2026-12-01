@@ -16,6 +16,7 @@ use crate::{Result, VmmError};
 
 mod disk;
 pub use disk::raw_to_vhdx;
+pub mod platform;
 
 type Handle = *mut c_void;
 type OperationCallback = Option<unsafe extern "system" fn(Handle, *mut c_void)>;
