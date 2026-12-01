@@ -490,17 +490,19 @@ mod tests {
     async fn the_guest_agent_and_writable_disk_survive_a_second_boot() {
         let assets = std::env::var_os("CUA_TEST_HCS_ASSETS")
             .map(std::path::PathBuf::from)
-            .expect("CUA_TEST_HCS_ASSETS must point to kernel, initrd.cpio and base.vhdx");
+            .expect("CUA_TEST_HCS_ASSETS must point to kernel, initrd.cpio and base.squashfs");
         let sid = std::env::var("CUA_TEST_HCS_SID").expect("the SID of this test account");
         let dir = tempfile::tempdir().unwrap();
         let raw = dir.path().join("scratch.ext4");
+        let base = dir.path().join("base.vhdx");
         let disk = dir.path().join("space.vhdx");
+        raw_to_vhdx(&assets.join("base.squashfs"), &base).unwrap();
         expand_template(SCRATCH_TEMPLATE, &raw, 1 << 30).unwrap();
         raw_to_vhdx(&raw, &disk).unwrap();
         let guest = Guest {
             kernel: &assets.join("kernel"),
             initrd: &assets.join("initrd.cpio"),
-            base: &assets.join("base.vhdx"),
+            base: &base,
             writable: &disk,
             service_sid: &sid,
             memory_mb: 512,
