@@ -619,16 +619,25 @@ jobs:
         run: |
           set -euo pipefail
           cli=target/x86_64-apple-darwin/release/cua-spaces-cli
-          work="$(mktemp -d "$RUNNER_TEMP/cua-owner-migration.XXXXXX")"
-          trap 'rm -rf -- "$work"' EXIT
+          work="$(mktemp -d "$RUNNER_TEMP/cua.XXXXXX")"
+          export CUA_HOME="$work/cli" CUA_TELEMETRY=0
+          unset CUA_DAEMON CUA_DAEMON_TOKEN
           mkdir "$work/source"
-          args=(--from "$work/source" --to "$work/destination"
+          args=(--from "$work/source" --to "$work/to"
                 --owner-prefix flip-0123456789abcdef0123- --primary '' --journal "$work/journal")
+          trap 'if [[ -S "$work/to/cua.sock" ]]; then
+                  "$cli" spaces migrate-owner --mode undo "${args[@]}" || true
+                fi
+                rm -rf -- "$work"' EXIT
           "$cli" spaces migrate-owner --help
           "$cli" spaces migrate-owner --mode check "${args[@]}"
           test -z "$("$cli" spaces migrate-owner --mode inventory "${args[@]}")"
-          test ! -e "$work/destination"
+          test ! -e "$work/to"
           test ! -e "$work/journal"
+          "$cli" spaces migrate-owner --mode apply "${args[@]}"
+          test -S "$work/to/cua.sock"
+          "$cli" spaces migrate-owner --mode undo "${args[@]}"
+          test ! -S "$work/to/cua.sock"
       - name: Verify and sign the CLI slices
         working-directory: libs/cua
         run: |
