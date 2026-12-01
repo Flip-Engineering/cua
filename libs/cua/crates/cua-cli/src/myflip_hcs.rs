@@ -100,6 +100,15 @@ impl Install {
         if feature.configure().map_err(native)? == Provisioned::RestartNeeded {
             return Ok(11);
         }
+        use cua_vmm::network::{NetworkSupport, Placement, network_support};
+        if !matches!(
+            network_support(cua_vmm::BackendKind::Hcs, "windows", Placement::Local),
+            NetworkSupport::Enforced { .. }
+        ) {
+            return Err(CuaError::Unsupported(
+                "the My Flip HCS provider needs enforced internet-only networking".into(),
+            ));
+        }
         let service = self.service()?;
         service.install().map_err(native)?;
         let sid = Sid::lookup(service.account()).map_err(native)?;
