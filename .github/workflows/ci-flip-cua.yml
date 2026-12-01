@@ -75,9 +75,10 @@ jobs:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
         run: |
           full=true
-          if [[ "$GITHUB_EVENT_NAME" == pull_request ]] &&
-             git diff --quiet "$BASE_SHA" HEAD -- libs/cua libs/cua-driver/rust .cargo rust-toolchain.toml; then
-            full=false
+          if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then
+            changed=$(git -c safe.directory="$GITHUB_WORKSPACE" diff --name-only "$BASE_SHA" HEAD -- \
+              libs/cua libs/cua-driver/rust .cargo rust-toolchain.toml)
+            if [[ -z "$changed" ]]; then full=false; fi
           fi
           echo "full=$full" >> "$GITHUB_OUTPUT"
       - name: Check the fork's test runner policy
