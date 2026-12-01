@@ -60,6 +60,8 @@ mod jobs_cmd;
 pub mod keyvault_cmd;
 mod mcp;
 mod member_cmd;
+#[cfg(target_os = "macos")]
+mod migrate_owner;
 mod network_cmd;
 pub mod onboard;
 mod persistent_cmd;
@@ -1331,6 +1333,10 @@ fn all_command_paths() -> Vec<String> {
             out.push(name.clone());
         }
         for sub in subs {
+            // This platform-specific updater command bypasses telemetry.
+            if name == "spaces" && sub.get_name() == "migrate-owner" {
+                continue;
+            }
             out.push(format!("{name}.{}", sub.get_name()));
         }
     }
@@ -1341,6 +1347,10 @@ fn all_command_paths() -> Vec<String> {
 /// Whether a command records a `cua_cli_command` event (not `cua telemetry`
 /// itself, and not the internal docs dump).
 fn records_telemetry(c: &Command) -> bool {
+    #[cfg(target_os = "macos")]
+    if matches!(c, Command::Spaces(host::SpacesCmd::MigrateOwner(_))) {
+        return false;
+    }
     // `cua auth keychain` is the Spaces app's own launch check: no usage
     // event, and never the first-run notice (the app shows its own).
     !matches!(
@@ -1383,6 +1393,10 @@ async fn run(cli: Cli, out: &mut dyn Write) -> Result<i32, CuaError> {
     }
     // Commands that need no SDK handle.
     match &cli.command {
+        #[cfg(target_os = "macos")]
+        Command::Spaces(host::SpacesCmd::MigrateOwner(args)) => {
+            return migrate_owner::run(args, out).await;
+        }
         Command::Experiments(cmd) => return experiments_cmd::run(cmd, json, out),
         Command::Images(cmd) => {
             return match cmd {

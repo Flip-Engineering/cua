@@ -345,6 +345,10 @@ pub enum MachinesCmd {
 
 #[derive(Subcommand, Debug)]
 pub enum SpacesCmd {
+    /// Move My Flip's existing macOS Spaces to its private provider.
+    #[cfg(target_os = "macos")]
+    #[command(hide = true)]
+    MigrateOwner(crate::migrate_owner::Args),
     /// Registered Spaces and your computers on the relay.
     #[command(
         visible_alias = "list",
@@ -950,6 +954,8 @@ impl SpacesCmd {
     /// a new command has to pick a route here.
     pub(crate) fn runs_through_sdk(&self) -> bool {
         match self {
+            #[cfg(target_os = "macos")]
+            Self::MigrateOwner(_) => false,
             Self::Ls { .. } | Self::Default { .. } => false,
             Self::Add { .. }
             | Self::Create { .. }
@@ -2019,6 +2025,12 @@ pub async fn run_spaces_sdk(
         SpacesCmd::Default { .. } => {
             return Err(CuaError::Internal(
                 "`cua spaces default` runs against the relay directly".into(),
+            ));
+        }
+        #[cfg(target_os = "macos")]
+        SpacesCmd::MigrateOwner(_) => {
+            return Err(CuaError::Internal(
+                "`cua spaces migrate-owner` runs on the host".into(),
             ));
         }
     }
