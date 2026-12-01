@@ -14,6 +14,9 @@ use windows_sys::Win32::System::LibraryLoader::{
 
 use crate::{Result, VmmError};
 
+mod disk;
+pub use disk::raw_to_vhdx;
+
 type Handle = *mut c_void;
 type OperationCallback = Option<unsafe extern "system" fn(Handle, *mut c_void)>;
 type CreateOperation = unsafe extern "system" fn(*mut c_void, OperationCallback) -> Handle;
