@@ -523,6 +523,16 @@ impl LumeCmd {
         if !channel.is_local() {
             return Ok(Self::plain(bin));
         }
+        Self::isolated(config_root, bin, vm_dir)
+    }
+
+    /// Prepare a Lume subprocess with a private store and settings directory,
+    /// including when the installed binary belongs to the stable channel.
+    pub(crate) fn isolated(
+        config_root: &Path,
+        bin: PathBuf,
+        vm_dir: &Path,
+    ) -> std::io::Result<Self> {
         let xdg = config_root.join("xdg");
         seed_config(&xdg.join("lume").join("config.yaml"), vm_dir)?;
         let temp = config_root.join("tmp");
@@ -613,7 +623,7 @@ pub fn config_yaml(vm_dir: &str) -> String {
     let dir = yaml_string(vm_dir);
     let cache = yaml_string(&format!("{vm_dir}/cache"));
     format!(
-        "# Written by Cua Spaces Local: its Lume keeps VMs apart from the released Cua Spaces.\n\
+        "# Written by Cua to isolate this Lume VM store.\n\
          defaultLocationName: \"home\"\n\
          cacheDirectory: {cache}\n\
          cachingEnabled: false\n\
