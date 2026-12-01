@@ -32,7 +32,8 @@ name: "CD: cua-spacesd"
 # secret gives ad-hoc signed / unsigned assets, published as a prerelease
 # whose title and notes say so. The release (a Release Please draft) is
 # published once every asset is attached, with a keyless Sigstore bundle per
-# asset.
+# asset. Flip's stable release uses this same Sigstore trust policy that its
+# installer verifies. Native OS signing is added when configured.
 #
 # A manual dispatch is a dry run by default (artifacts only). With
 # dry_run=false it rebuilds an existing `cua-spacesd-v<version>` tag and
@@ -56,7 +57,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: cd-cua-spacesd-${{ github.ref }}-${{ inputs.version || '' }}
+  group: cd-cua-spacesd-${{ github.ref_name == 'main' && format('cua-spacesd-v{0}', inputs.version) || github.ref_name }}
   cancel-in-progress: false
 
 env:
@@ -70,8 +71,9 @@ env:
   CARGO_INCREMENTAL: "0"
   CARGO_BUILD_JOBS: "4"
   CARGO_PROFILE_RELEASE_DEBUG: "0"
-  # Registries and the fail-closed signing gates are for trycua/cua only.
+  # Only the upstream repository mirrors releases to the public CDN.
   CANONICAL: ${{ github.repository == 'trycua/cua' }}
+  STABLE_RELEASE_REPO: ${{ github.repository == 'trycua/cua' || github.repository == 'Flip-Engineering/cua' }}
 
 jobs:
   version:
@@ -97,8 +99,11 @@ jobs:
             REF="$GITHUB_REF"
             PUBLISH=true
           else
-            VERSION="${INPUT_VERSION#v}"
+            VERSION="$INPUT_VERSION"
             if [[ "$INPUT_DRY_RUN" == "false" ]]; then
+              if [[ "$GITHUB_REF" != refs/heads/main ]]; then
+                echo "Dispatch a publishing run from main" >&2; exit 1
+              fi
               REF="refs/tags/cua-spacesd-v$VERSION"
               PUBLISH=true
             else
@@ -109,9 +114,13 @@ jobs:
           if ! [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
             echo "invalid version $VERSION" >&2; exit 1
           fi
+          if [[ "$GITHUB_REPOSITORY" == Flip-Engineering/cua && "$PUBLISH" == true && "$VERSION" == *-* ]]; then
+            echo "Flip only publishes stable version numbers; use a dry run for a preview" >&2
+            exit 1
+          fi
           PRERELEASE=false
-          # Off trycua/cua every release is a prerelease (never "latest").
-          [[ "$VERSION" == *-* || "$CANONICAL" != true ]] && PRERELEASE=true
+          # Only the trusted upstream and Flip repositories publish stable releases.
+          [[ "$VERSION" == *-* || "$STABLE_RELEASE_REPO" != true ]] && PRERELEASE=true
           {
             echo "version=$VERSION"
             echo "tag=cua-spacesd-v$VERSION"
@@ -236,7 +245,6 @@ jobs:
       KEYCHAIN_PASSWORD: temporary-cd-keychain-pwd
       BUNDLE_ID: com.trycua.cua-env-driver
       PUBLISH: ${{ needs.version.outputs.publish }}
-      # A publishing run on trycua/cua never ships unsigned assets.
       REQUIRE_SIGNING: ${{ needs.version.outputs.publish == 'true' && github.repository == 'trycua/cua' }}
     defaults:
       run:
@@ -304,12 +312,11 @@ jobs:
             echo "sign=false" >> "$GITHUB_OUTPUT"
             echo "::notice::No Developer ID secrets; shipping ad-hoc signed macOS assets."
           fi
-          if [ -n "$APPLICATION_CERT_BASE64" ] && [ -n "$APPLE_ID" ] && [ -n "$APP_SPECIFIC_PASSWORD" ]; then
+          if [ -n "$APPLICATION_CERT_BASE64" ] && [ -n "$APPLE_ID" ] && [ -n "$APP_SPECIFIC_PASSWORD" ] && [ -n "$TEAM_ID" ]; then
             echo "notarize=true" >> "$GITHUB_OUTPUT"
           else
             echo "notarize=false" >> "$GITHUB_OUTPUT"
           fi
-          # A trycua/cua release never ships ad-hoc signed or unnotarized.
           if [ "$REQUIRE_SIGNING" = true ]; then
             for name in APPLICATION_CERT_BASE64 CERT_PASSWORD DEVELOPER_NAME TEAM_ID APPLE_ID APP_SPECIFIC_PASSWORD; do
               if [ -z "${!name}" ]; then
@@ -442,7 +449,7 @@ jobs:
           workspaces: "libs/cua-spacesd -> target"
           shared-key: libs-cua-spacesd-release
       - name: Require Authenticode for a published release
-        if: env.PUBLISH == 'true' && github.repository == 'trycua/cua' && (vars.AZURE_CLIENT_ID == '' || vars.AZURE_ARTIFACT_SIGNING_ENDPOINT == '')
+        if: env.PUBLISH == 'true' && env.CANONICAL == 'true' && (vars.AZURE_CLIENT_ID == '' || vars.AZURE_ARTIFACT_SIGNING_ENDPOINT == '')
         run: |
           echo "::error::refusing to publish an unsigned cua-spacesd.exe: the Azure Artifact Signing vars are not set in the cua-driver-release-signing environment"
           exit 1
@@ -511,96 +518,635 @@ jobs:
           path: ${{ runner.temp }}/signing/windows.txt
           if-no-files-found: error
 
+  # The Cua Spaces build of the `cua` command (cua-spaces-cli, FSL-1.1-MIT), built for the
+  # computers MyFlip runs VMs on. Its assets join the cua-spacesd release: each binary is
+  # `cua-spaces-cli-<triple>[.exe]` with a `.sha256` file, listed in SHA256SUMS and signed with
+  # a Sigstore bundle by the release job.
+  cua-cli-linux:
+    needs: version
+    name: cua-cli linux ${{ matrix.arch }}
+    runs-on: [self-hosted, Linux, X64, docker-linux]
+    env:
+      CARGO_BUILD_JOBS: "1"
+    container: debian:11
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { arch: x86_64, target: x86_64-unknown-linux-gnu }
+          - { arch: aarch64, target: aarch64-unknown-linux-gnu }
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          ref: ${{ needs.version.outputs.ref }}
+      - name: Install build dependencies
+        run: bash libs/cua-spacesd/packaging/release/debian-build-deps.sh
+      - name: Set up Linux ARM64 cross-compilation
+        if: matrix.arch == 'aarch64'
+        run: bash libs/cua-spacesd/packaging/release/setup-linux-arm64.sh ${{ matrix.target }}
+      - name: Install protoc
+        uses: ./.github/actions/setup-protoc
+      - uses: dtolnay/rust-toolchain@1.97.1
+        with:
+          targets: ${{ matrix.target }}
+      - name: Build
+        working-directory: libs/cua
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          if [[ "$TARGET" == aarch64-unknown-linux-gnu ]]; then
+            ulimit -Sn "$(ulimit -Hn)"
+            cargo zigbuild --target "$TARGET.2.31" --locked --release -p cua-spaces-cli --bin cua-spaces-cli
+          else
+            cargo build --target "$TARGET" --locked --release -p cua-spaces-cli --bin cua-spaces-cli
+          fi
+      - name: Check the cross-compiled CLI
+        if: matrix.arch == 'aarch64'
+        working-directory: libs/cua
+        run: bash ../cua-spacesd/packaging/release/check-linux-binary.sh target/${{ matrix.target }}/release/cua-spaces-cli 2.31
+      - name: Package
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          name="cua-spaces-cli-${{ matrix.target }}"
+          cp libs/cua/target/${{ matrix.target }}/release/cua-spaces-cli "dist/$name"
+          (cd dist && sha256sum "$name" > "$name.sha256")
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: cua-spacesd-cli-${{ matrix.target }}
+          path: dist/*
+          if-no-files-found: error
+      - name: Give the work folder back to the runner's user
+        if: always()
+        run: chown -hR "$(stat -c %u:%g "$RUNNER_WORKSPACE")" "$GITHUB_WORKSPACE"
+
+  cua-cli-macos:
+    needs: version
+    name: cua-cli macos
+    runs-on: [self-hosted, macOS, X64, flip-macos-lab]
+    env:
+      APPLICATION_CERT_BASE64: ${{ secrets.APPLICATION_CERT_BASE64 }}
+      CERT_PASSWORD: ${{ secrets.CERT_PASSWORD }}
+      DEVELOPER_NAME: ${{ secrets.DEVELOPER_NAME }}
+      TEAM_ID: ${{ secrets.TEAM_ID }}
+      REQUIRE_SIGNING: ${{ needs.version.outputs.publish == 'true' && github.repository == 'trycua/cua' }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          ref: ${{ needs.version.outputs.ref }}
+      - name: Install protoc
+        uses: ./.github/actions/setup-protoc
+      - uses: dtolnay/rust-toolchain@1.97.1
+        with:
+          targets: aarch64-apple-darwin, x86_64-apple-darwin
+      - name: Build x86_64 and cross-compile arm64 using the macOS SDK
+        working-directory: libs/cua
+        run: |
+          set -euo pipefail
+          export SDKROOT="$(xcrun --sdk macosx --show-sdk-path)"
+          for target in x86_64-apple-darwin aarch64-apple-darwin; do
+            cargo build --locked --release --target "$target" -p cua-spaces-cli --bin cua-spaces-cli
+          done
+      - name: Check the Flip macOS migration interface before release
+        if: github.repository == 'Flip-Engineering/cua' && needs.version.outputs.publish == 'true'
+        working-directory: libs/cua
+        run: target/x86_64-apple-darwin/release/cua-spaces-cli spaces migrate-owner --help
+      - name: Verify and sign the CLI slices
+        working-directory: libs/cua
+        run: |
+          set -euo pipefail
+          if [ -z "$APPLICATION_CERT_BASE64" ] || [ -z "$DEVELOPER_NAME" ] || [ -z "$TEAM_ID" ]; then
+            if [ "$REQUIRE_SIGNING" = true ]; then
+              echo "::error::Developer ID signing is required for the published macOS CLI"
+              exit 1
+            fi
+            exit 0
+          fi
+          signing_dir="$(mktemp -d "$RUNNER_TEMP/cua-cli-signing.XXXXXX")"
+          keychain="$signing_dir/signing.keychain"
+          key_password="$(openssl rand -hex 24)"
+          trap 'security delete-keychain "$keychain" 2>/dev/null || true; rm -rf -- "$signing_dir"' EXIT
+          security create-keychain -p "$key_password" "$keychain"
+          security unlock-keychain -p "$key_password" "$keychain"
+          printf '%s' "$APPLICATION_CERT_BASE64" | base64 --decode > "$signing_dir/application.p12"
+          security import "$signing_dir/application.p12" -k "$keychain" -P "$CERT_PASSWORD" -T /usr/bin/codesign
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$key_password" "$keychain" >/dev/null
+          for target in x86_64-apple-darwin aarch64-apple-darwin; do
+            binary="target/$target/release/cua-spaces-cli"
+            codesign --force --timestamp --options runtime --keychain "$keychain" \
+              --sign "Developer ID Application: ${DEVELOPER_NAME} (${TEAM_ID})" "$binary"
+            codesign --verify --strict "$binary"
+          done
+      - name: Package
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          for target in x86_64-apple-darwin aarch64-apple-darwin; do
+            name="cua-spaces-cli-$target"
+            cp "libs/cua/target/$target/release/cua-spaces-cli" "dist/$name"
+            (cd dist && shasum -a 256 "$name" > "$name.sha256")
+          done
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: cua-spacesd-cli-macos
+          path: dist/*
+          if-no-files-found: error
+
+  cua-cli-windows:
+    needs: version
+    name: cua-cli windows x86_64
+    runs-on: [self-hosted, Windows, X64, flip-windows-lab]
+    environment: cua-driver-release-signing
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      PUBLISH: ${{ needs.version.outputs.publish }}
+      TARGET: x86_64-pc-windows-msvc
+      CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS: "-C target-feature=+crt-static"
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          ref: ${{ needs.version.outputs.ref }}
+      - name: Set a short Cargo target directory
+        run: printf 'CARGO_TARGET_DIR=%s/c\n' "$RUNNER_TEMP" >> "$GITHUB_ENV"
+      - name: Require Authenticode for a published release
+        if: env.PUBLISH == 'true' && env.CANONICAL == 'true' && (vars.AZURE_CLIENT_ID == '' || vars.AZURE_ARTIFACT_SIGNING_ENDPOINT == '')
+        run: |
+          echo "::error::Windows CLI and gateway signing are required for this repository"
+          exit 1
+      - name: Install protoc
+        uses: ./.github/actions/setup-protoc
+      - uses: dtolnay/rust-toolchain@1.97.1
+        with:
+          targets: x86_64-pc-windows-msvc
+      - uses: ./.github/actions/rust-cache
+        with:
+          workspaces: libs/cua
+          shared-key: libs-cua-cli-windows-release
+      - name: Install Go for the Windows VM gateway
+        uses: actions/setup-go@4a3601121dd01d1626a1e23e37211e3254c1c06c # v6.4.0
+        with:
+          go-version-file: libs/cua/netgw/go.mod
+          cache-dependency-path: libs/cua/netgw/go.sum
+      - name: Build
+        working-directory: libs/cua
+        run: cargo build --locked --release --target "$TARGET" -p cua-spaces-cli --bin cua-spaces-cli
+      - name: Build the Windows VM gateway
+        working-directory: libs/cua
+        env:
+          GOOS: windows
+          GOARCH: amd64
+          CUA_NETGW_VERSION: ${{ needs.version.outputs.version }}
+        run: netgw/build.sh "$RUNNER_TEMP/cua-netgw"
+      - name: Check the native Windows VM interfaces
+        run: |
+          cli="$CARGO_TARGET_DIR/$TARGET/release/cua-spaces-cli.exe"
+          "$cli" host config --help
+          "$cli" daemon --help
+          "$cli" mcp --help
+      - name: Check the Flip Hyper-V provider interface before release
+        if: github.repository == 'Flip-Engineering/cua' && needs.version.outputs.publish == 'true'
+        run: |
+          set -euo pipefail
+          cli="$CARGO_TARGET_DIR/$TARGET/release/cua-spaces-cli.exe"
+          "$cli" host myflip-hcs configure --help
+          "$cli" host myflip-hcs undo --help
+      - name: Check the gateway version
+        run: |
+          "$RUNNER_TEMP/cua-netgw/cua-netgw.exe" -version
+      - name: Azure login for Artifact Signing
+        if: vars.AZURE_CLIENT_ID != '' && vars.AZURE_ARTIFACT_SIGNING_ENDPOINT != ''
+        uses: azure/login@f5d393ae46f8fde4be8b75f32e3fc50e654ad0ca # v3.0.1
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+      - name: Sign Windows Cua CLI and gateway
+        if: vars.AZURE_CLIENT_ID != '' && vars.AZURE_ARTIFACT_SIGNING_ENDPOINT != ''
+        uses: azure/artifact-signing-action@c7ab2a863ab5f9a846ddb8265964877ef296ee82 # v2.0.0
+        with:
+          # Install the module on every run: a cached one skipped the install and was not found (#5838).
+          cache-dependencies: 'false'
+          endpoint: ${{ vars.AZURE_ARTIFACT_SIGNING_ENDPOINT }}
+          signing-account-name: ${{ vars.AZURE_ARTIFACT_SIGNING_ACCOUNT_NAME }}
+          certificate-profile-name: ${{ vars.AZURE_ARTIFACT_SIGNING_CERTIFICATE_PROFILE_NAME }}
+          files: |
+            ${{ env.CARGO_TARGET_DIR }}/${{ env.TARGET }}/release/cua-spaces-cli.exe
+            ${{ runner.temp }}/cua-netgw/cua-netgw.exe
+          file-digest: SHA256
+          timestamp-rfc3161: http://timestamp.acs.microsoft.com
+          timestamp-digest: SHA256
+          description: Cua Spaces CLI and VM Gateway
+          description-url: https://cua.ai
+      - name: Verify Authenticode signature
+        if: vars.AZURE_CLIENT_ID != '' && vars.AZURE_ARTIFACT_SIGNING_ENDPOINT != ''
+        shell: pwsh
+        run: |
+          $targets = @(
+            "$env:CARGO_TARGET_DIR/$env:TARGET/release/cua-spaces-cli.exe",
+            "$env:RUNNER_TEMP/cua-netgw/cua-netgw.exe"
+          )
+          foreach ($target in $targets) {
+            $signature = Get-AuthenticodeSignature -FilePath $target
+            if ($signature.Status -ne 'Valid') {
+              throw "Invalid Authenticode signature for $($target): $($signature.StatusMessage)"
+            }
+          }
+      - name: Package
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          name="cua-spaces-cli-$TARGET.exe"
+          gateway="cua-netgw-$TARGET.exe"
+          cp "$CARGO_TARGET_DIR/$TARGET/release/cua-spaces-cli.exe" "dist/$name"
+          cp "$RUNNER_TEMP/cua-netgw/cua-netgw.exe" "dist/$gateway"
+          cp libs/cua/crates/cua-spaces-cli/LICENSE dist/LICENSE-FSL-1.1-MIT
+          cp libs/cua/netgw/NOTICE dist/cua-netgw-NOTICE.txt
+          cp libs/cua/netgw/LICENSES/Apache-2.0-gvisor-tap-vsock.txt dist/cua-netgw-Apache-2.0-gvisor-tap-vsock.txt
+          cd dist
+          for file in "$name" "$gateway" LICENSE-FSL-1.1-MIT cua-netgw-*.txt; do
+            sha256sum "$file" > "$file.sha256"
+          done
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: cua-spacesd-cli-windows
+          path: dist/*
+          if-no-files-found: error
+
+  # Cua's cursor-theme compiler for Flip's server (flip-engineer/flip#2846): the cua-sdk
+  # sidecar compiles each owner's hand theme with it. One extra asset of the release,
+  # `cua-cursor-theme-x86_64-unknown-linux-gnu` with a `.sha256` file, listed in SHA256SUMS
+  # and signed like the others; it is not one of the spacesd targets.
+  cursor-theme-linux:
+    needs: version
+    name: cua-cursor-theme linux x86_64
+    runs-on: [self-hosted, Linux, X64, docker-linux]
+    timeout-minutes: 90
+    container:
+      image: "debian:11"
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          ref: ${{ needs.version.outputs.ref }}
+      - name: Install build dependencies
+        run: bash libs/cua-spacesd/packaging/release/debian-build-deps.sh
+      - name: Install protoc
+        uses: ./.github/actions/setup-protoc
+      - uses: dtolnay/rust-toolchain@1.97.1
+        with:
+          targets: x86_64-unknown-linux-gnu
+          components: rustfmt
+      - name: Build
+        working-directory: libs/cua-driver/rust
+        run: cargo build --locked --release --target x86_64-unknown-linux-gnu -p cursor-theme-cli --bin cua-cursor-theme
+      - name: Package
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          name=cua-cursor-theme-x86_64-unknown-linux-gnu
+          cp libs/cua-driver/rust/target/x86_64-unknown-linux-gnu/release/cua-cursor-theme "dist/$name"
+          strip "dist/$name"
+          "dist/$name" list
+          (cd dist && sha256sum "$name" > "$name.sha256")
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: cua-spacesd-cursor-theme-x86_64-unknown-linux-gnu
+          path: dist/*
+          if-no-files-found: error
+      - name: Give the work folder back to the runner's user
+        if: always()
+        run: chown -hR "$(stat -c %u:%g "$RUNNER_WORKSPACE")" "$GITHUB_WORKSPACE"
+
+  # Flip's gVisor build (libs/flip-runsc): gVisor's runsc at the release pinned in
+  # libs/flip-runsc/versions.env, plus the NVIDIA driver versions of drivers.json and the
+  # Volta classes. One extra asset per architecture, `flip-runsc-<x86_64|aarch64>.tar.gz`
+  # with a `.sha256` file, listed in SHA256SUMS and signed like the others. Flip's updater
+  # installs it and registers it with the machine's container engine.
+  # The release gate for Flip's runsc: every NVIDIA driver version that
+  # drivers.json adds to gVisor's table is compared again with its base, and the
+  # job fails when an interface header changed. Its notes go into the release
+  # notes. It also refreshes NVIDIA's security bulletins, which the runsc
+  # tarball carries for the updater.
+  runsc-data:
+    needs: version
+    name: flip-runsc driver gate and bulletins
+    if: github.repository == 'Flip-Engineering/cua'
+    runs-on:
+      group: baton2-native-homelab
+      labels: [self-hosted, Linux, X64, docker-linux]
+    timeout-minutes: 30
+    container:
+      image: debian:12
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          ref: ${{ needs.version.outputs.ref }}
+      - name: Install dependencies
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends ca-certificates git python3
+      - name: Compare every accepted driver version with its base
+        run: |
+          set -euo pipefail
+          source libs/flip-runsc/versions.env
+          mkdir -p runsc-data
+          nvidia="$RUNNER_TEMP/nvidia"
+          git init -q "$nvidia"
+          git -C "$nvidia" remote add origin https://github.com/NVIDIA/open-gpu-kernel-modules.git
+          python3 -c 'import sys, urllib.request; open(sys.argv[2], "wb").write(urllib.request.urlopen(sys.argv[1], timeout=60).read())' \
+            "https://raw.githubusercontent.com/google/gvisor/$GVISOR_RELEASE_COMMIT/pkg/sentry/devices/nvproxy/version.go" \
+            "$RUNNER_TEMP/version.go"
+          python3 libs/flip-runsc/driver_table.py verify --version-go "$RUNNER_TEMP/version.go" \
+            --nvidia-repo "$nvidia" --drivers libs/flip-runsc/drivers.json --notes runsc-data/DRIVER-NOTES.md
+          cat runsc-data/DRIVER-NOTES.md
+      - name: Refresh NVIDIA's driver security bulletins
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: python3 libs/flip-runsc/bulletins.py refresh --out runsc-data/bulletins.json
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: flip-runsc-data
+          path: runsc-data/*
+          if-no-files-found: error
+      - name: Give the work folder back to the runner's user
+        if: always()
+        run: chown -hR "$(stat -c %u:%g "$RUNNER_WORKSPACE")" "$GITHUB_WORKSPACE"
+
+  # Flip's QEMU: QEMU with virglrenderer and Venus, for the KVM guest kind on
+  # Linux computers whose GPU has no gVisor proxy. Built on the oldest C library
+  # the runner image has; VERSIONS in the tarball names the oldest glibc it needs.
+  qemu-linux:
+    needs: version
+    name: flip-qemu linux x86_64
+    if: github.repository == 'Flip-Engineering/cua'
+    runs-on:
+      group: baton2-native-homelab
+      labels: [self-hosted, Linux, X64, docker-linux]
+    timeout-minutes: 90
+    container:
+      image: debian:12
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          ref: ${{ needs.version.outputs.ref }}
+      - name: Install build dependencies
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends ca-certificates curl git xz-utils gcc g++ make \
+            binutils python3 python3-venv python3-yaml ninja-build pkg-config patchelf libglib2.0-dev \
+            libpixman-1-dev libepoxy-dev libgbm-dev libdrm-dev libvulkan-dev libslirp-dev \
+            libseccomp-dev libcap-ng-dev zlib1g-dev flex bison bzip2
+      - name: Build
+        run: bash libs/flip-qemu/build.sh "$RUNNER_TEMP/flip-qemu" dist
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: cua-spacesd-flip-qemu-x86_64
+          path: dist/*
+          if-no-files-found: error
+      - name: Give the work folder back to the runner's user
+        if: always()
+        run: chown -hR "$(stat -c %u:%g "$RUNNER_WORKSPACE")" "$GITHUB_WORKSPACE"
+
+  runsc-linux:
+    needs: [version, runsc-data]
+    name: flip-runsc linux ${{ matrix.arch }}
+    if: github.repository == 'Flip-Engineering/cua'
+    runs-on:
+      group: baton2-native-homelab
+      labels: [self-hosted, Linux, X64, docker-linux]
+    timeout-minutes: 60
+    container:
+      image: debian:12
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [amd64, arm64]
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          ref: ${{ needs.version.outputs.ref }}
+      - name: Install build dependencies
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends ca-certificates git python3 gcc libc6-dev \
+            gcc-aarch64-linux-gnu libc6-dev-arm64-cross
+      - name: Read the Go version of the pinned gVisor
+        id: go
+        run: |
+          set -euo pipefail
+          source libs/flip-runsc/versions.env
+          echo "version=$GO_VERSION" >> "$GITHUB_OUTPUT"
+      - uses: actions/setup-go@4a3601121dd01d1626a1e23e37211e3254c1c06c # v6.4.0
+        with:
+          go-version: ${{ steps.go.outputs.version }}
+          cache: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: flip-runsc-data
+          path: runsc-data
+      - name: Build
+        env:
+          FLIP_RUNSC_BULLETINS: runsc-data/bulletins.json
+        run: bash libs/flip-runsc/build.sh "${{ matrix.arch }}" "$RUNNER_TEMP/flip-runsc" dist
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: cua-spacesd-flip-runsc-${{ matrix.arch }}
+          path: dist/*
+          if-no-files-found: error
+      - name: Give the work folder back to the runner's user
+        if: always()
+        run: chown -hR "$(stat -c %u:%g "$RUNNER_WORKSPACE")" "$GITHUB_WORKSPACE"
+
+  # Flip's runsc keeps a Space's root filesystem writes across a stop and a
+  # start (--overlay2=none, as Flip's updater registers it): a gate for the
+  # release. It runs its own dockerd, so it needs a privileged container.
+  runsc-overlay-proof:
+    needs: [version, runsc-linux]
+    name: flip-runsc keeps root writes
+    if: github.repository == 'Flip-Engineering/cua'
+    runs-on:
+      group: baton2-native-homelab
+      labels: [self-hosted, Linux, X64, docker-linux]
+    timeout-minutes: 20
+    container:
+      image: debian:12
+      options: --privileged
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          ref: ${{ needs.version.outputs.ref }}
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: cua-spacesd-flip-runsc-amd64
+          path: runsc-dist
+      - name: Install Docker
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends ca-certificates docker.io tar
+      - name: Write, stop, start, read
+        run: |
+          set -euo pipefail
+          mkdir -p runsc
+          tar -xzf runsc-dist/flip-runsc-*-x86_64.tar.gz -C runsc
+          bash libs/flip-runsc/overlay-proof.sh runsc "$RUNNER_TEMP/overlay-proof"
+      - name: Give the work folder back to the runner's user
+        if: always()
+        run: chown -hR "$(stat -c %u:%g "$RUNNER_WORKSPACE")" "$GITHUB_WORKSPACE"
+
+  hcs-guest:
+    needs: version
+    if: github.repository == 'Flip-Engineering/cua'
+    runs-on:
+      group: baton2-native-homelab
+      labels: [self-hosted, Linux, X64, docker-linux]
+    timeout-minutes: 60
+    container: debian:12
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          ref: ${{ needs.version.outputs.ref }}
+          persist-credentials: false
+      - name: Install kernel and guest build dependencies
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends \
+            bc bison build-essential ca-certificates cpio curl file flex git libelf-dev libssl-dev xz-utils
+      - uses: dtolnay/rust-toolchain@1.97.1
+        with:
+          targets: x86_64-unknown-linux-musl
+      - name: Build the static Cua init
+        working-directory: libs/cua
+        run: cargo build --locked --release --target x86_64-unknown-linux-musl -p cua-microvm-init
+      - name: Package the Hyper-V guest
+        run: |
+          set -euo pipefail
+          work=$(mktemp -d "$RUNNER_TEMP/cua-hcs.XXXXXX")
+          trap 'rm -rf -- "$work"' EXIT
+          bash libs/cua-spacesd/packaging/release/build-hcs-guest.sh "$work" dist \
+            libs/cua/target/x86_64-unknown-linux-musl/release/cua-microvm-init
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: cua-spacesd-hcs-guest
+          path: dist/*
+          if-no-files-found: error
+      - name: Give the work folder back to the runner's user
+        if: always()
+        run: chown -hR "$(stat -c %u:%g "$RUNNER_WORKSPACE")" "$GITHUB_WORKSPACE"
+
   release:
-    needs: [version, check-version, linux, macos, windows]
-    if: needs.version.outputs.publish == 'true'
+    needs: [version, check-version, linux, macos, windows, cua-cli-linux, cua-cli-macos, cua-cli-windows, cursor-theme-linux, runsc-data, runsc-linux, runsc-overlay-proof, qemu-linux, hcs-guest]
+    if: >-
+      !cancelled() && !contains(needs.*.result, 'failure') &&
+      (needs.version.outputs.publish != 'true' || needs.check-version.result == 'success') &&
+      (github.repository != 'Flip-Engineering/cua' || needs.runsc-overlay-proof.result == 'success')
     runs-on:
       group: baton2-native-homelab
       labels: [self-hosted, Linux, X64, baton2-native-linux-x64]
     permissions:
       contents: write
-      # Keyless Sigstore signing of the release assets.
       id-token: write
     steps:
-      - uses: sigstore/cosign-installer@d58896d6a1865668819e1d91763c7751a165e159 # v3.9.2
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          persist-credentials: false
+          sparse-checkout: libs/cua-spacesd/packaging/release
+      - name: Create a fresh release directory
+        id: paths
+        run: |
+          set -euo pipefail
+          staging="$(mktemp -d "$RUNNER_TEMP/cua-release.XXXXXX")"
+          echo "staging=$staging" >> "$GITHUB_OUTPUT"
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           pattern: cua-spacesd-*
-          path: release
-          merge-multiple: true
+          path: ${{ steps.paths.outputs.staging }}/artifacts
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        if: github.repository == 'Flip-Engineering/cua'
+        with:
+          name: flip-runsc-data
+          path: ${{ steps.paths.outputs.staging }}/runsc-data
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           pattern: signing-*
-          path: signing
+          path: ${{ steps.paths.outputs.staging }}/signing
           merge-multiple: true
-      - name: Verify checksums and write SHA256SUMS
-        working-directory: release
+      - name: Check release completeness and write SHA256SUMS
+        working-directory: ${{ steps.paths.outputs.staging }}
         run: |
           set -euo pipefail
-          for sum in *.sha256; do sha256sum -c "$sum"; done
-          find . -maxdepth 1 -type f ! -name '*.sha256' -printf '%f\n' | sort | xargs sha256sum > SHA256SUMS
-          cat SHA256SUMS
-          for f in SHA256SUMS $(awk '{print $2}' SHA256SUMS); do
-            cosign sign-blob --yes --bundle "$f.sigstore.json" "$f" >/dev/null
+          flags=()
+          if [[ "$GITHUB_REPOSITORY" == Flip-Engineering/cua ]]; then
+            flags+=(--flip)
+            dir=artifacts/flip-runsc-bulletins
+            mkdir "$dir"
+            cp runsc-data/bulletins.json "$dir/flip-runsc-bulletins.json"
+            (cd "$dir" && sha256sum flip-runsc-bulletins.json > flip-runsc-bulletins.json.sha256)
+          fi
+          python3 "$GITHUB_WORKSPACE/libs/cua-spacesd/packaging/release/assemble.py" artifacts release "${flags[@]}"
+      - uses: sigstore/cosign-installer@d58896d6a1865668819e1d91763c7751a165e159 # v3.9.2
+        if: needs.version.outputs.publish == 'true'
+      - name: Sign and verify the release manifest and every payload
+        if: needs.version.outputs.publish == 'true'
+        working-directory: ${{ steps.paths.outputs.staging }}/release
+        run: |
+          set -euo pipefail
+          identity="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/.github/workflows/cd-cua-spacesd.yml@$GITHUB_REF"
+          for file in SHA256SUMS $(awk '{print $2}' SHA256SUMS); do
+            cosign sign-blob --yes --bundle "$file.sigstore.json" "$file" >/dev/null
+            cosign verify-blob --bundle "$file.sigstore.json" --certificate-identity "$identity" \
+              --certificate-oidc-issuer https://token.actions.githubusercontent.com "$file"
           done
-      - name: Upload to the GitHub release
+      - name: Verify all uploads on a draft and publish it
+        if: needs.version.outputs.publish == 'true'
+        working-directory: ${{ steps.paths.outputs.staging }}
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ needs.version.outputs.tag }}
           VERSION: ${{ needs.version.outputs.version }}
           PRERELEASE: ${{ needs.version.outputs.prerelease }}
-        run: |
-          set -euo pipefail
-          # release-please creates a draft release with the tag; a hand-pushed
-          # tag gets a new release here.
-          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-            gh release upload "$TAG" release/* --clobber --repo "$GITHUB_REPOSITORY"
-          else
-            FLAGS=()
-            [ "$PRERELEASE" = true ] && FLAGS+=(--prerelease)
-            gh release create "$TAG" release/* --repo "$GITHUB_REPOSITORY" --verify-tag \
-              --title "cua-spacesd $VERSION" --notes "cua-spacesd $VERSION release assets." \
-              "${FLAGS[@]}"
-          fi
-          # Release Please's draft keeps its assets private (downloads 404);
-          # publish it now that every asset is attached. Staging builds and
-          # X.Y.Z-suffix versions are prereleases. No cua-spacesd release is
-          # ever the repository's Latest: that is the Cua Spaces app's
-          # (a stable cua-spacesd release took it from cua-spaces-v0.20.0 on
-          # 5 Nov 2026).
-          FLAGS=(--draft=false --latest=false)
-          [ "$PRERELEASE" = true ] && FLAGS+=(--prerelease)
-          if [ "$CANONICAL" != true ] || grep -q UNSIGNED signing/*.txt; then
-            label="staging"; [ "$CANONICAL" = true ] && label="test"
-            # Name the unsigned platforms: "UNSIGNED: windows-x64".
-            unsigned="$(grep -h UNSIGNED signing/*.txt | cut -d: -f1 | sort | paste -sd, - | sed 's/,/, /g')"
-            [ -n "$unsigned" ] && label="$label, UNSIGNED: $unsigned"
-            {
-              echo "**$GITHUB_REPOSITORY prerelease ($label).** Built by cd-cua-spacesd.yml at $GITHUB_REF ($GITHUB_SHA)."
-              echo
-              echo "Signing:"
-              echo "- linux: no OS code signing (Sigstore bundle only)"
-              sed 's/^/- /' signing/*.txt
-            } > notes.md
-            FLAGS+=(--title "cua-spacesd $VERSION ($label)" --notes-file notes.md)
-          fi
-          gh release edit "$TAG" "${FLAGS[@]}" --repo "$GITHUB_REPOSITORY"
-          # Release Please's own draft is listed as untagged-<hash>, which the
-          # tag lookup above never sees; drop it now that the tagged release is
-          # published, or it piles up for good (42 drafts on 8 Nov 2026).
-          for id in $(gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" \
-            --jq ".[] | select(.draft and (.tag_name | startswith(\"untagged-\")) and .name == \"cua-spacesd: v${VERSION}\") | .id"); do
-            gh api -X DELETE "repos/$GITHUB_REPOSITORY/releases/$id"
-          done
+        run: bash "$GITHUB_WORKSPACE/libs/cua-spacesd/packaging/release/publish.sh"
+      - name: Remove release staging
+        if: always() && steps.paths.outputs.staging != ''
+        env:
+          RELEASE_STAGING: ${{ steps.paths.outputs.staging }}
+        run: rm -rf -- "$RELEASE_STAGING"
       # Publishing a draft can still hand this component the repo-wide "Latest"
       # (cua-spacesd 0.12.1 and 0.12.2 did, despite --latest=false). Put it back
       # on Cua Spaces; the release-latest-guard schedule is the backstop.
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
-        if: always() && github.repository == 'trycua/cua'
+        if: always() && github.repository == 'trycua/cua' && needs.version.outputs.publish == 'true'
         with:
           sparse-checkout: .github/scripts
       - name: Keep Latest on Cua Spaces
-        if: always() && github.repository == 'trycua/cua'
+        if: always() && github.repository == 'trycua/cua' && needs.version.outputs.publish == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
         run: python3 .github/scripts/pin_latest_release.py
