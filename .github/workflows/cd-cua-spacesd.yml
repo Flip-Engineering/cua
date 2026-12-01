@@ -749,7 +749,7 @@ jobs:
         run: |
           set -euo pipefail
           for sum in *.sha256; do sha256sum -c "$sum"; done
-          find . -maxdepth 1 -type f ! -name '*.sha256' -printf '%f\n' | sort | xargs sha256sum > SHA256SUMS
+          find . -maxdepth 1 -type f ! -name '*.sha256' ! -name SHA256SUMS -printf '%f\n' | sort | xargs sha256sum > SHA256SUMS
           sha256sum -c SHA256SUMS
           for f in SHA256SUMS $(awk '{print $2}' SHA256SUMS); do
             cosign sign-blob --yes --bundle "$f.sigstore.json" "$f" >/dev/null
