@@ -36,7 +36,10 @@ jobs:
     runs-on:
       group: baton2-native-homelab
       labels: [self-hosted, Linux, X64, docker-linux]
-    container: ubuntu:24.04
+    container:
+      image: ubuntu:24.04
+      # Reap orphaned test children and allow the Spaces scale fixtures' sockets.
+      options: --init --ulimit nofile=65536:65536
     timeout-minutes: 90
     defaults:
       run:
