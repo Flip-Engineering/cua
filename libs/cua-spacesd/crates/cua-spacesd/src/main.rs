@@ -1109,7 +1109,10 @@ async fn serve(args: ServeArgs, join: Option<JoinArgs>) -> Result<Exit, BoxError
             addr,
         );
         tokio::spawn(cua_spacesd_server::mesh_host::run(mesh, shutdown.clone()));
-        tokio::spawn(cua_relay::client::run(join_config, shutdown.clone()));
+        tokio::spawn(supervise_relay(
+            ctx.clone(),
+            cua_relay::client::run(join_config, shutdown.clone()),
+        ));
     }
     server.serve(listener).await?;
     Ok(if ctx.restart_requested() {
@@ -1129,6 +1132,46 @@ async fn serve(args: ServeArgs, join: Option<JoinArgs>) -> Result<Exit, BoxError
     } else {
         Exit::Done
     })
+}
+
+async fn supervise_relay(
+    ctx: ServerContext,
+    relay: impl std::future::Future<Output = ()> + Send + 'static,
+) {
+    let result = tokio::spawn(relay).await;
+    if ctx.shutdown_token().is_cancelled() {
+        return;
+    }
+    // The local listener can still serve when the relay worker has exited.
+    // Drain and re-exec so the fresh process joins with the current token.
+    tracing::error!(?result, "relay worker exited; restarting the connector");
+    ctx.request_shutdown(true);
+}
+
+#[cfg(test)]
+mod relay_supervision_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_failed_relay_task_restarts_the_connector() {
+        let ctx = ServerContext::new(ServerConfig::default(), None);
+
+        supervise_relay(ctx.clone(), async { panic!("relay task failed") }).await;
+
+        assert!(ctx.shutdown_token().is_cancelled());
+        assert!(ctx.restart_requested());
+    }
+
+    #[tokio::test]
+    async fn an_intentional_shutdown_does_not_restart_the_connector() {
+        let ctx = ServerContext::new(ServerConfig::default(), None);
+        let shutdown = ctx.shutdown_token();
+        ctx.request_shutdown(false);
+
+        supervise_relay(ctx.clone(), async move { shutdown.cancelled().await }).await;
+
+        assert!(!ctx.restart_requested());
+    }
 }
 
 /// The environment variables that carry the token the process started with
