@@ -426,6 +426,7 @@ async fn undo(
                 cmd.arg("--daemon").arg(socket).args(["daemon", "stop"]);
                 run_child(&mut cmd, "stop the private Cua provider").await?;
             }
+            target.lume.stop_private_server().await.map_err(vmm)?;
         }
         journal.advance(Phase::DestinationStopped)?;
     }

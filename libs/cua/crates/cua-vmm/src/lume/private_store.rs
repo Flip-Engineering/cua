@@ -11,6 +11,8 @@ use crate::error::{Result, VmmError};
 use super::LumeClient;
 
 const MARKER: &str = "owner-store.json";
+#[cfg(target_os = "macos")]
+const SERVER: &str = "owner-server.json";
 
 #[derive(Deserialize, Serialize)]
 struct Settings {
@@ -86,6 +88,114 @@ impl Store {
             expected.display()
         )))
     }
+
+    pub(super) async fn lock_server(&self) -> Result<std::fs::File> {
+        let path = self.root.join("owner-server.lock");
+        tokio::task::spawn_blocking(move || {
+            let file = std::fs::OpenOptions::new()
+                .create(true)
+                .truncate(false)
+                .write(true)
+                .open(path)?;
+            file.lock()?;
+            Ok(file)
+        })
+        .await
+        .map_err(|e| VmmError::other(e.to_string()))?
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(super) fn remember_server(&self, pid: u32) -> Result<()> {
+        let process = ServerProcess::current(pid)
+            .ok_or_else(|| VmmError::other("the private Lume server exited during startup"))?;
+        cua_home::write_private(&self.root.join(SERVER), &serde_json::to_vec(&process)?)?;
+        Ok(())
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(super) async fn stop_server(&self, client: &LumeClient) -> Result<()> {
+        use std::time::Duration;
+
+        let _lock = self.lock_server().await?;
+        let path = self.root.join(SERVER);
+        let process = match std::fs::read(&path) {
+            Ok(data) => serde_json::from_slice::<ServerProcess>(&data)?,
+            Err(e) if e.kind() == io::ErrorKind::NotFound && !client.reachable().await => {
+                return Ok(());
+            }
+            Err(e) => return Err(e.into()),
+        };
+        if client.reachable().await {
+            self.check_server(client).await?;
+            if !process.is_current() {
+                return Err(VmmError::other("the private Lume server's process changed"));
+            }
+        }
+        if process.is_current() {
+            // SAFETY: the PID is positive and matches the saved process start time and uid.
+            if unsafe { libc::kill(process.pid as libc::pid_t, libc::SIGTERM) } != 0 {
+                let e = io::Error::last_os_error();
+                if e.raw_os_error() != Some(libc::ESRCH) {
+                    return Err(e.into());
+                }
+            }
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+            while process.is_current() {
+                if tokio::time::Instant::now() >= deadline {
+                    return Err(VmmError::other("the private Lume server is still running"));
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        }
+        std::fs::remove_file(path)?;
+        Ok(())
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[derive(Deserialize, Serialize, PartialEq, Eq)]
+struct ServerProcess {
+    pid: u32,
+    started: (u64, u64),
+    uid: u32,
+}
+
+#[cfg(target_os = "macos")]
+impl ServerProcess {
+    fn current(pid: u32) -> Option<Self> {
+        use std::mem::{MaybeUninit, size_of};
+
+        let number: libc::pid_t = pid.try_into().ok().filter(|&n| n > 0)?;
+        let mut info = MaybeUninit::<libc::proc_bsdinfo>::uninit();
+        let size = size_of::<libc::proc_bsdinfo>();
+        // SAFETY: PROC_PIDTBSDINFO writes at most the supplied buffer size.
+        let read = unsafe {
+            libc::proc_pidinfo(
+                number,
+                libc::PROC_PIDTBSDINFO,
+                0,
+                info.as_mut_ptr().cast(),
+                size as _,
+            )
+        };
+        if read != size as i32 {
+            return None;
+        }
+        // SAFETY: a complete proc_bsdinfo was written.
+        let info = unsafe { info.assume_init() };
+        if info.pbi_status == libc::SZOMB as u32 || info.pbi_uid != unsafe { libc::geteuid() } {
+            return None;
+        }
+        Some(Self {
+            pid,
+            started: (info.pbi_start_tvsec, info.pbi_start_tvusec),
+            uid: info.pbi_uid,
+        })
+    }
+
+    fn is_current(&self) -> bool {
+        Self::current(self.pid).as_ref() == Some(self)
+    }
 }
 
 #[cfg(test)]
@@ -106,5 +216,23 @@ mod tests {
             ..Default::default()
         });
         assert_eq!(runtime.client().base(), first.url());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn undo_stops_only_the_process_recorded_for_the_private_store() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Store::prepare(home.path()).unwrap();
+        let client = LumeClient::new(store.url());
+        let mut owned = tokio::process::Command::new("/bin/sleep");
+        let mut owned = owned.arg("60").kill_on_drop(true).spawn().unwrap();
+        let mut other = tokio::process::Command::new("/bin/sleep");
+        let mut other = other.arg("60").kill_on_drop(true).spawn().unwrap();
+        store.remember_server(owned.id().unwrap()).unwrap();
+        store.stop_server(&client).await.unwrap();
+        assert!(owned.wait().await.unwrap().code().is_none());
+        assert!(other.try_wait().unwrap().is_none());
+        other.kill().await.unwrap();
+        store.stop_server(&client).await.unwrap();
     }
 }

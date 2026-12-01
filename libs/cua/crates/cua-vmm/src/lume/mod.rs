@@ -791,6 +791,7 @@ impl LumeRuntime {
     /// that from then on; `system` uses it and names it in a failed start.
     pub async fn ensure_serving(&self) -> Result<()> {
         if let Some(store) = private_store::Store::read(&self.cfg.root)? {
+            let _lock = store.lock_server().await?;
             return if self.client.reachable().await {
                 store.check_server(&self.client).await
             } else {
@@ -827,6 +828,15 @@ impl LumeRuntime {
             return Ok(());
         }
         self.spawn_serve().await
+    }
+
+    /// Stop only a Lume process that Cua started for this private store.
+    #[cfg(target_os = "macos")]
+    pub async fn stop_private_server(&self) -> Result<()> {
+        private_store::Store::read(&self.cfg.root)?
+            .ok_or_else(|| VmmError::invalid("this provider has no private Lume store"))?
+            .stop_server(&self.client)
+            .await
     }
 
     /// The `lume serve` at `old_url` is Lume `old` (too old): use a current
@@ -963,7 +973,10 @@ impl LumeRuntime {
         }
         // No `lume serve` answers, so none of its pulls runs: a pull a
         // killed serve left half-made in its temp dir is only taking space.
-        sweep_pull_dirs_for(&lume, &lume_temp_dir(), STALE_PULL_DIR_IDLE);
+        let store = private_store::Store::read(&self.cfg.root)?;
+        if store.is_none() {
+            sweep_pull_dirs_for(&lume, &lume_temp_dir(), STALE_PULL_DIR_IDLE);
+        }
         let log = std::fs::File::create(self.cfg.root.join("serve.log"))?;
         let mut cmd = lume.command();
         cmd.args(["serve", "--port", &self.port().to_string()])
@@ -975,18 +988,37 @@ impl LumeRuntime {
             use std::os::unix::process::CommandExt;
             cmd.process_group(0); // outlive this process; not tied to our terminal
         }
-        let child = cmd.spawn()?;
+        let mut child = cmd.spawn()?;
+        #[cfg(target_os = "macos")]
+        if let Some(store) = &store
+            && let Err(error) = store.remember_server(child.id())
+        {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(error);
+        }
         tracing::info!(pid = child.id(), "started lume serve");
         let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
         while tokio::time::Instant::now() < deadline {
             if self.client.reachable().await {
-                if let Some(store) = private_store::Store::read(&self.cfg.root)? {
-                    store.check_server(&self.client).await?;
+                if let Some(store) = &store
+                    && let Err(error) = store.check_server(&self.client).await
+                {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(error);
                 }
                 *self.accepted.lock().unwrap_or_else(|e| e.into_inner()) = Some(self.client.base());
                 return Ok(());
             }
+            if let Some(exit) = child.try_wait()? {
+                return Err(VmmError::other(format!("lume serve exited with {exit}")));
+            }
             tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+        if store.is_some() {
+            let _ = child.kill();
+            let _ = child.wait();
         }
         Err(VmmError::other(format!(
             "started `lume serve` but {} did not answer within 30s (see {})",
