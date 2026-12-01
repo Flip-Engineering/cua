@@ -99,7 +99,9 @@ jobs:
           python3 -m unittest discover -s libs/cua-spacesd/packaging/release -p 'test_assemble.py'
           bash -n libs/cua-spacesd/packaging/release/build-hcs-guest.sh
           bash -n libs/cua-spacesd/packaging/release/publish.sh
-          python3 -m pytest -q libs/flip-runsc/tests
+          scratch="$(mktemp -d "$RUNNER_TEMP/flip-runsc-pytest.XXXXXX")"
+          trap 'rm -rf -- "$scratch"' EXIT
+          python3 -m pytest -q --basetemp "$scratch/pytest" libs/flip-runsc/tests
       - uses: dtolnay/rust-toolchain@4716b85f2fac3e324e64fa2810f6b5c3905760a5 # 1.97.1
       - uses: ./.github/actions/setup-protoc
       - name: Test driver process and timing fixtures
