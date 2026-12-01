@@ -252,6 +252,18 @@ pub fn capabilities(backend: BackendKind) -> Capabilities {
             claim: true,
             prepare: false,
         },
+        BackendKind::Hcs => Capabilities {
+            guests: &["linux"],
+            archs: &["x86_64"],
+            pause: false,
+            checkpoint: false,
+            fork: false,
+            kvm: false,
+            nested_virt: false,
+            forwarded: true,
+            claim: false,
+            prepare: false,
+        },
         // Apple's runtime helper owns the VM: no pause, no snapshots.
         BackendKind::Containerization => Capabilities {
             guests: &["linux"],

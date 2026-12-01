@@ -787,6 +787,9 @@ pub fn support_on(backend: BackendKind, os: &str) -> Support {
         BackendKind::Firecracker => Support::Unsupported {
             why: "an egress policy (Firecracker microVMs run on Linux only)",
         },
+        BackendKind::Hcs => Support::Unsupported {
+            why: "an egress policy (HCS guest NICs are currently disabled)",
+        },
         BackendKind::Qemu if linux => Support::Host { point: NS_POINT },
         BackendKind::Qemu if os == "macos" || os == "windows" => Support::Host {
             point: crate::netgw::POINT,
@@ -815,13 +818,14 @@ pub fn support_on(backend: BackendKind, os: &str) -> Support {
 }
 
 /// Every backend, for drift guards over [`support`].
-pub const BACKENDS: [BackendKind; 8] = [
+pub const BACKENDS: [BackendKind; 9] = [
     BackendKind::Lume,
     BackendKind::Qemu,
     BackendKind::QemuDocker,
     BackendKind::Container,
     BackendKind::Managed,
     BackendKind::Firecracker,
+    BackendKind::Hcs,
     BackendKind::Containerization,
     BackendKind::Vz,
 ];
