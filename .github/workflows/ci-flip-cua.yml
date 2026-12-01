@@ -35,7 +35,7 @@ jobs:
     if: github.repository == 'Flip-Engineering/cua' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
     runs-on:
       group: baton2-native-homelab
-      labels: [self-hosted, Linux, X64, baton2-native-linux-x64]
+      labels: [self-hosted, Linux, X64, docker-linux]
     container: ubuntu:24.04
     timeout-minutes: 90
     defaults:
