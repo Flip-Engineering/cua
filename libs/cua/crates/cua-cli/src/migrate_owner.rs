@@ -12,6 +12,7 @@ use cua_spaces::owner_migration::{Journal, Migration, OwnerVm, Phase, inventory,
 use cua_spaces::registry::Registry;
 use cua_vmm::Runtime;
 use cua_vmm::lume::{LumeConfig, LumeRuntime, OwnedVms, private_store::Store};
+use sha2::{Digest, Sha256};
 use tokio::process::Command;
 
 type Result<T> = std::result::Result<T, CuaError>;
@@ -253,8 +254,14 @@ impl<'a> Provider<'a> {
 
 async fn check(migration: &Migration, source: &Provider<'_>, vms: &[OwnerVm]) -> Result<()> {
     let primary = select_primary(vms, &migration.requested_primary)?;
-    if !Registry::new(&migration.to).list()?.is_empty() {
-        return Err(invalid("the destination already has registered Spaces"));
+    let target = Provider::at(&migration.to);
+    if !Registry::new(&migration.to).list()?.is_empty()
+        || target.active_socket()?.is_some()
+        || Store::read(&target.lume_root).map_err(vmm)?.is_some()
+    {
+        return Err(invalid(
+            "the destination is already in use by a Cua provider",
+        ));
     }
     if vms.is_empty() {
         return Ok(());
@@ -314,9 +321,10 @@ async fn apply(
         ));
     }
     let archive_dir = journal_path.with_extension("owner-files");
-    let identity = journal_path
+    let journal_location = journal_path
         .to_str()
         .ok_or_else(|| invalid("the journal path must be UTF-8"))?;
+    let identity = format!("{:x}", Sha256::digest(journal_location.as_bytes()));
     if journal.phase() == Some(Phase::Prepared) {
         for vm in vms.iter().filter(|vm| Some(*vm) != primary) {
             let path = archive_dir.join(format!("{}.tar", vm.name));
@@ -343,7 +351,7 @@ async fn apply(
             copy_disk(
                 &source.bundle(&vm.name).await?,
                 &store.vm_dir().join(&vm.name),
-                identity,
+                &identity,
             )
             .await?;
             copy_registration(source, target, vm)?;
@@ -367,6 +375,7 @@ async fn apply(
                     vm,
                     other,
                     &archive_dir.join(format!("{}.tar", other.name)),
+                    &identity,
                 )
                 .await?;
             }
@@ -393,26 +402,30 @@ async fn undo(
         journal.advance(Phase::UndoStarted)?;
     }
     if journal.phase() == Some(Phase::UndoStarted) {
-        if let Some(vm) = select_primary(&vms, primary)?
-            && Store::read(&target.lume_root).map_err(vmm)?.is_some()
-            && target.lume.client().reachable().await
-        {
-            target.lume.ensure_serving().await.map_err(vmm)?;
-            if target
-                .lume
-                .client()
-                .get(&vm.name)
-                .await
-                .map_err(vmm)?
-                .is_some()
+        if Store::read(&target.lume_root).map_err(vmm)?.is_some() {
+            if let Some(vm) = select_primary(&vms, primary)?
+                && target.lume.client().reachable().await
             {
-                target.lume.stop(&vm.name).await.map_err(vmm)?;
+                target.lume.ensure_serving().await.map_err(vmm)?;
+                if target
+                    .lume
+                    .client()
+                    .get(&vm.name)
+                    .await
+                    .map_err(vmm)?
+                    .is_some()
+                {
+                    target.lume.stop(&vm.name).await.map_err(vmm)?;
+                    if target.power(vm).await? == PowerState::Running {
+                        return Err(invalid(format!("{} is still running", vm.id)));
+                    }
+                }
             }
-        }
-        if let Some(socket) = target.active_socket()? {
-            let mut cmd = target.child()?;
-            cmd.arg("--daemon").arg(socket).args(["daemon", "stop"]);
-            run_child(&mut cmd, "stop the private Cua provider").await?;
+            if let Some(socket) = target.active_socket()? {
+                let mut cmd = target.child()?;
+                cmd.arg("--daemon").arg(socket).args(["daemon", "stop"]);
+                run_child(&mut cmd, "stop the private Cua provider").await?;
+            }
         }
         journal.advance(Phase::DestinationStopped)?;
     }
@@ -567,11 +580,13 @@ async fn import_home(
     vm: &OwnerVm,
     other: &OwnerVm,
     path: &Path,
+    identity: &str,
 ) -> Result<()> {
     const SCRIPT: &str = r#"
 set -eu
 dest="$HOME/Moved from $1"
-if [ -d "$dest" ] && [ -f "$dest/.cua-owner-migration" ]; then
+if [ -d "$dest" ] && [ ! -L "$dest" ] && [ -f "$dest/.cua-owner-migration" ] &&
+   [ "$(/bin/cat "$dest/.cua-owner-migration")" = "$2" ]; then
   /bin/cat >/dev/null
   exit 0
 fi
@@ -580,12 +595,12 @@ stage=$(/usr/bin/mktemp -d "$HOME/.cua-move.XXXXXXXX")
 trap '/bin/rm -rf -- "$stage"' EXIT
 /bin/mkdir "$stage/files"
 /usr/bin/tar -x -p -f - -C "$stage/files"
-: > "$stage/.cua-owner-migration"
+printf '%s\n' "$2" > "$stage/.cua-owner-migration"
 /bin/mv -n -- "$stage" "$dest"
-[ -f "$dest/.cua-owner-migration" ]
+[ -f "$dest/.cua-owner-migration" ] && [ "$(/bin/cat "$dest/.cua-owner-migration")" = "$2" ]
 "#;
     let mut cmd = target.exec(&vm.id)?;
-    cmd.args([SCRIPT, "cua-owner-migration", &other.name])
+    cmd.args([SCRIPT, "cua-owner-migration", &other.name, identity])
         .stdin(File::open(path).map_err(crate::util::internal)?);
     run_child(&mut cmd, &format!("merge the files of {}", other.id)).await
 }
@@ -632,5 +647,53 @@ mod tests {
             copy_disk(&from, &to, "another-journal").await,
             Err(CuaError::InvalidArgument(reason)) if reason.ends_with("contains a different VM")
         ));
+    }
+
+    #[tokio::test]
+    #[ignore = "mounts a private APFS image for native macOS qualification"]
+    async fn the_copied_vm_disk_contains_the_original_filesystem_data() {
+        use std::process::Command as NativeCommand;
+
+        let root = tempfile::tempdir().unwrap();
+        let from = root.path().join("source-vm");
+        let to = root.path().join("private-vm");
+        let payload = root.path().join("payload");
+        let mount = root.path().join("mount");
+        for dir in [&from, &payload, &mount] {
+            fs::create_dir(dir).unwrap();
+        }
+        let evidence = b"the existing Space's owner data";
+        fs::write(payload.join("owner.txt"), evidence).unwrap();
+        fs::write(from.join("config.json"), b"{}").unwrap();
+        fs::write(from.join("nvram.bin"), b"native fixture nvram").unwrap();
+        let image = from.join("guest.dmg");
+        let status = NativeCommand::new("/usr/bin/hdiutil")
+            .args([
+                "create", "-quiet", "-size", "96m", "-fs", "APFS", "-format", "UDRW",
+            ])
+            .arg("-srcfolder")
+            .arg(&payload)
+            .arg(&image)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        fs::rename(image, from.join("disk.img")).unwrap();
+        copy_disk(&from, &to, "native-apfs-test").await.unwrap();
+        let status = NativeCommand::new("/usr/bin/hdiutil")
+            .args(["attach", "-quiet", "-readonly", "-nobrowse", "-mountpoint"])
+            .arg(&mount)
+            .arg(to.join("disk.img"))
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let recovered = fs::read(mount.join("owner.txt"));
+        let status = NativeCommand::new("/usr/bin/hdiutil")
+            .args(["detach", "-quiet"])
+            .arg(&mount)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        assert_eq!(recovered.unwrap(), evidence);
+        assert!(from.join("disk.img").is_file());
     }
 }

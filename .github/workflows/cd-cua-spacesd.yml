@@ -616,7 +616,19 @@ jobs:
       - name: Check the Flip macOS migration interface before release
         if: github.repository == 'Flip-Engineering/cua' && needs.version.outputs.publish == 'true'
         working-directory: libs/cua
-        run: target/x86_64-apple-darwin/release/cua-spaces-cli spaces migrate-owner --help
+        run: |
+          set -euo pipefail
+          cli=target/x86_64-apple-darwin/release/cua-spaces-cli
+          work="$(mktemp -d "$RUNNER_TEMP/cua-owner-migration.XXXXXX")"
+          trap 'rm -rf -- "$work"' EXIT
+          mkdir "$work/source"
+          args=(--from "$work/source" --to "$work/destination"
+                --owner-prefix flip-0123456789abcdef0123- --primary '' --journal "$work/journal")
+          "$cli" spaces migrate-owner --help
+          "$cli" spaces migrate-owner --mode check "${args[@]}"
+          test -z "$("$cli" spaces migrate-owner --mode inventory "${args[@]}")"
+          test ! -e "$work/destination"
+          test ! -e "$work/journal"
       - name: Verify and sign the CLI slices
         working-directory: libs/cua
         run: |
