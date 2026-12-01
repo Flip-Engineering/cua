@@ -447,6 +447,7 @@ fn wide(text: &std::ffi::OsStr) -> Result<Vec<u16>> {
 mod tests {
     use super::*;
     use crate::exec::{ExecRequest, GuestExec};
+    use crate::microvm::agent::VsockExec;
     use crate::microvm::rootfs::{SCRATCH_TEMPLATE, expand_template};
 
     #[test]
@@ -526,18 +527,23 @@ mod tests {
             )
         };
         let vm = start().await.unwrap();
-        GuestExec::exec(
-            vm.agent(),
-            ExecRequest::sh("printf %s owner-data >/owner-data"),
-        )
-        .await
-        .unwrap()
-        .check("write data in the guest")
-        .unwrap();
+        let executor = VsockExec {
+            agent: vm.agent().clone(),
+        };
+        executor
+            .exec(ExecRequest::sh("printf %s owner-data >/owner-data"))
+            .await
+            .unwrap()
+            .check("write data in the guest")
+            .unwrap();
         vm.stop().await.unwrap();
 
         let vm = start().await.unwrap();
-        let data = GuestExec::exec(vm.agent(), ExecRequest::sh("cat /owner-data"))
+        let executor = VsockExec {
+            agent: vm.agent().clone(),
+        };
+        let data = executor
+            .exec(ExecRequest::sh("cat /owner-data"))
             .await
             .unwrap()
             .check("read data after the guest restarts")
