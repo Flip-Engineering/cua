@@ -27,6 +27,7 @@ mod release;
 pub use release::GuestAssets;
 mod runtime;
 pub use runtime::HcsRuntime;
+pub mod service;
 
 type Handle = *mut c_void;
 type OperationCallback = Option<unsafe extern "system" fn(Handle, *mut c_void)>;
