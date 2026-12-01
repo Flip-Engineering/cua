@@ -72,6 +72,25 @@ impl HcsRuntime {
         })
     }
 
+    /// Called by the restricted service after its request listener stops.
+    pub async fn stop_all(&self) -> Result<()> {
+        let running = std::mem::take(&mut *self.live.lock().await);
+        let mut failure = None;
+        let mut stops = tokio::task::JoinSet::new();
+        for live in running.into_values() {
+            stops.spawn(live.guest.stop());
+        }
+        while let Some(result) = stops.join_next().await {
+            let result = result
+                .map_err(|e| VmmError::other(e.to_string()))
+                .and_then(|inner| inner);
+            if let Err(error) = result {
+                failure.get_or_insert(error);
+            }
+        }
+        failure.map_or(Ok(()), Err)
+    }
+
     fn path(&self, name: &str) -> PathBuf {
         self.images.dir(name).join("hcs.json")
     }

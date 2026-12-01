@@ -300,6 +300,10 @@ impl Ready {
         )
     }
 
+    pub fn stopping(&self) -> Result<()> {
+        self.status(SERVICE_STOP_PENDING, 0, 0)
+    }
+
     fn status(&self, state: u32, controls: u32, error: u32) -> Result<()> {
         let pending = state == SERVICE_START_PENDING || state == SERVICE_STOP_PENDING;
         let status = SERVICE_STATUS {

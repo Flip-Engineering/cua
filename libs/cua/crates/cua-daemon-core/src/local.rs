@@ -750,10 +750,10 @@ impl Default for VmmLocal {
 impl VmmLocal {
     /// Use only HCS in the dedicated My Flip service process.
     #[cfg(windows)]
-    pub fn myflip_hcs(runtime: cua_vmm::microvm::hcs::HcsRuntime) -> Self {
+    pub fn myflip_hcs(runtime: Arc<cua_vmm::microvm::hcs::HcsRuntime>) -> Self {
         cua_sandbox_core::placement::enable_hcs_service();
         let mut local = Self::default();
-        local.hcs = Some(Arc::new(runtime));
+        local.hcs = Some(runtime);
         local
     }
 

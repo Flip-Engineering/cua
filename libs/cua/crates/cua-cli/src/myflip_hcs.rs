@@ -348,7 +348,7 @@ pub fn maybe_serve() -> Option<Result<()>> {
             rt.block_on(async move {
                 ComputeCore::load()?.basic_properties()?;
                 let worker: Worker = serde_json::from_slice(&fs::read(path)?)?;
-                let local = HcsRuntime::new(
+                let local = Arc::new(HcsRuntime::new(
                     home.join("vmm/hcs"),
                     GuestAssets {
                         kernel: worker.kernel,
@@ -356,11 +356,13 @@ pub fn maybe_serve() -> Option<Result<()>> {
                     },
                     worker.sid,
                     cua_image::RootfsLayerResolver::shared(),
-                )?;
+                )?);
                 let runtime = cua_daemon::Runtime::new(cua_daemon::RuntimeConfig {
                     state_dir: Some(home.join("sandboxes")),
                     spaces_home: Some(home),
-                    vmm: Some(Arc::new(cua_daemon::local::VmmLocal::myflip_hcs(local))),
+                    vmm: Some(Arc::new(cua_daemon::local::VmmLocal::myflip_hcs(
+                        local.clone(),
+                    ))),
                     providers: Some(Vec::new()),
                     ..Default::default()
                 })
@@ -384,8 +386,9 @@ pub fn maybe_serve() -> Option<Result<()>> {
                     _ = stop.wait_for(|stop| *stop) => handle.shutdown(),
                     _ = shutdown.changed() => {}
                 }
+                ready.stopping()?;
                 handle.wait().await;
-                Ok(())
+                local.stop_all().await
             })
         })
         .map_err(native)
