@@ -4,8 +4,10 @@ use std::ffi::{CStr, c_void};
 use std::os::windows::ffi::OsStrExt as _;
 use std::path::Path;
 use std::ptr::{self, NonNull};
+use std::sync::Arc;
 use std::time::Duration;
 
+use cua_microvm_init::{BootConfig, Request};
 use serde_json::{Value, json};
 use windows_sys::Win32::Foundation::{FreeLibrary, HMODULE, LocalFree};
 use windows_sys::Win32::System::LibraryLoader::{
@@ -13,6 +15,8 @@ use windows_sys::Win32::System::LibraryLoader::{
 };
 
 use crate::{Result, VmmError};
+
+use super::agent::Agent;
 
 mod disk;
 pub use disk::raw_to_vhdx;
@@ -100,6 +104,11 @@ impl Guest<'_> {
 
 struct Library(HMODULE);
 
+// The module reference is process-wide. No caller can unload it while a
+// ComputeCore or a System holds its reference.
+unsafe impl Send for Library {}
+unsafe impl Sync for Library {}
+
 impl Drop for Library {
     fn drop(&mut self) {
         // SAFETY: this owns the reference acquired by LoadLibraryExW.
@@ -180,9 +189,14 @@ impl ComputeCore {
 
     /// Create a system and keep its controlling handle. If the create
     /// fails or the process exits, closing the last handle ends the VM.
-    pub fn create(&self, id: &str, guest: &Guest<'_>, timeout: Duration) -> Result<System<'_>> {
+    fn create(
+        self: &Arc<Self>,
+        id: &str,
+        configuration: Value,
+        timeout: Duration,
+    ) -> Result<System> {
         let id = wide(id.as_ref())?;
-        let configuration = wide(guest.configuration()?.to_string().as_ref())?;
+        let configuration = wide(configuration.to_string().as_ref())?;
         let operation = self.operation()?;
         let mut system = ptr::null_mut();
         // SAFETY: strings and operation are live, and the out pointer points to writable storage.
@@ -195,7 +209,10 @@ impl ComputeCore {
                 &mut system,
             )
         };
-        let system = NonNull::new(system).map(|handle| System { handle, core: self });
+        let system = NonNull::new(system).map(|handle| System {
+            handle,
+            core: self.clone(),
+        });
         Document(ptr::null_mut()).check("HcsCreateComputeSystem", status)?;
         operation.wait("HcsCreateComputeSystem", timeout)?;
         system.ok_or_else(|| VmmError::other("Windows returned no HCS compute-system handle"))
@@ -211,14 +228,25 @@ impl ComputeCore {
 }
 
 /// A compute system handle that keeps one VM alive.
-pub struct System<'a> {
+struct System {
     handle: NonNull<c_void>,
-    core: &'a ComputeCore,
+    core: Arc<ComputeCore>,
 }
 
-impl System<'_> {
+// HCS system handles belong to the process. The owning handle can move
+// between threads, and the module stays loaded throughout its lifetime.
+unsafe impl Send for System {}
+
+impl System {
     /// The running VM's GUID (the Hyper-V socket destination, not the HCS name).
-    pub fn runtime_id(&self, timeout: Duration) -> Result<String> {
+    fn runtime_id(&self, timeout: Duration) -> Result<String> {
+        self.properties(timeout)?["RuntimeId"]
+            .as_str()
+            .map(str::to_owned)
+            .ok_or_else(|| VmmError::other("HCS did not return the VM RuntimeId"))
+    }
+
+    fn properties(&self, timeout: Duration) -> Result<Value> {
         let operation = self.core.operation()?;
         // SAFETY: both handles are live. A null query asks for the basic properties.
         let status = unsafe {
@@ -231,23 +259,23 @@ impl System<'_> {
         let name = "HcsGetComputeSystemProperties";
         Document(ptr::null_mut()).check(name, status)?;
         let doc = operation.document(name, timeout)?;
-        let properties: Value = serde_json::from_str(&doc.text())?;
-        properties["RuntimeId"]
-            .as_str()
-            .map(str::to_owned)
-            .ok_or_else(|| VmmError::other("HCS did not return the VM RuntimeId"))
+        Ok(serde_json::from_str(&doc.text())?)
     }
 
-    pub fn start(&self, timeout: Duration) -> Result<()> {
+    fn start(&self, timeout: Duration) -> Result<()> {
         self.run(self.core.start, "HcsStartComputeSystem", timeout)
     }
 
-    pub fn shutdown(&self, timeout: Duration) -> Result<()> {
+    fn shutdown(&self, timeout: Duration) -> Result<()> {
         self.run(self.core.shutdown, "HcsShutDownComputeSystem", timeout)
     }
 
-    pub fn terminate(&self, timeout: Duration) -> Result<()> {
+    fn terminate(&self, timeout: Duration) -> Result<()> {
         self.run(self.core.terminate, "HcsTerminateComputeSystem", timeout)
+    }
+
+    fn is_stopped(&self, timeout: Duration) -> Result<bool> {
+        Ok(self.properties(timeout)?["State"].as_str() == Some("Stopped"))
     }
 
     fn run(&self, action: ChangeSystem, name: &str, timeout: Duration) -> Result<()> {
@@ -260,7 +288,76 @@ impl System<'_> {
     }
 }
 
-impl Drop for System<'_> {
+/// One running HCS guest. Losing this handle ends the compute system, but
+/// the disks belong to the provider and remain available for its next boot.
+pub struct RunningGuest {
+    system: System,
+    agent: Agent,
+}
+
+impl RunningGuest {
+    /// Cold boot from the provider's existing disks and send the workload
+    /// to the guest init over Hyper-V sockets.
+    pub async fn start(
+        id: &str,
+        guest: &Guest<'_>,
+        boot: BootConfig,
+        timeout: Duration,
+    ) -> Result<Self> {
+        let config = guest.configuration()?;
+        let id = id.to_owned();
+        let (system, runtime_id) = tokio::task::spawn_blocking(move || -> Result<_> {
+            let hcs = Arc::new(ComputeCore::load()?);
+            let system = hcs.create(&id, config, timeout)?;
+            system.start(timeout)?;
+            let runtime_id = system.runtime_id(timeout)?;
+            Ok((system, runtime_id))
+        })
+        .await
+        .map_err(|e| VmmError::other(e.to_string()))??;
+        let agent = Agent::hyperv(runtime_id);
+        agent.wait(timeout, || true).await?;
+        agent.request(&Request::Boot(boot), timeout).await?;
+        Ok(Self { system, agent })
+    }
+
+    pub fn agent(&self) -> &Agent {
+        &self.agent
+    }
+
+    /// Give the workload time to stop and the filesystem time to sync before
+    /// closing the controlling handle. Fall back to HCS if init has exited.
+    pub async fn stop(self) -> Result<()> {
+        let timeout = Duration::from_secs(15);
+        let graceful = self
+            .agent
+            .request(
+                &Request::Shutdown { grace_secs: 10 },
+                Duration::from_secs(3),
+            )
+            .await
+            .is_ok();
+        tokio::task::spawn_blocking(move || {
+            let system = self.system;
+            if graceful {
+                let deadline = std::time::Instant::now() + timeout;
+                while std::time::Instant::now() < deadline {
+                    if system.is_stopped(Duration::from_secs(2)).unwrap_or(false) {
+                        return Ok(());
+                    }
+                    std::thread::sleep(Duration::from_millis(150));
+                }
+            }
+            system
+                .shutdown(timeout)
+                .or_else(|_| system.terminate(timeout))
+        })
+        .await
+        .map_err(|e| VmmError::other(e.to_string()))?
+    }
+}
+
+impl Drop for System {
     fn drop(&mut self) {
         // SAFETY: this is the owning handle from HcsCreateComputeSystem.
         unsafe { (self.core.close_system)(self.handle.as_ptr()) };
@@ -349,6 +446,8 @@ fn wide(text: &std::ffi::OsStr) -> Result<Vec<u16>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::exec::{ExecRequest, GuestExec};
+    use crate::microvm::rootfs::{SCRATCH_TEMPLATE, expand_template};
 
     #[test]
     fn boot_only_attaches_the_two_private_scsi_disks() {
@@ -384,5 +483,64 @@ mod tests {
             vm["Chipset"]["LinuxKernelDirect"]["KernelCmdLine"],
             "console=hvc0 cua.block=scsi"
         );
+    }
+
+    #[tokio::test]
+    #[ignore = "requires an elevated Windows Hyper-V guest and native HCS boot assets"]
+    async fn the_guest_agent_and_writable_disk_survive_a_second_boot() {
+        let assets = std::env::var_os("CUA_TEST_HCS_ASSETS")
+            .map(std::path::PathBuf::from)
+            .expect("CUA_TEST_HCS_ASSETS must point to kernel, initrd.cpio and base.vhdx");
+        let sid = std::env::var("CUA_TEST_HCS_SID").expect("the SID of this test account");
+        let dir = tempfile::tempdir().unwrap();
+        let raw = dir.path().join("scratch.ext4");
+        let disk = dir.path().join("space.vhdx");
+        expand_template(SCRATCH_TEMPLATE, &raw, 1 << 30).unwrap();
+        raw_to_vhdx(&raw, &disk).unwrap();
+        let guest = Guest {
+            kernel: &assets.join("kernel"),
+            initrd: &assets.join("initrd.cpio"),
+            base: &assets.join("base.vhdx"),
+            writable: &disk,
+            service_sid: &sid,
+            memory_mb: 512,
+            cpus: 2,
+        };
+        let id = format!(
+            "cua-hcs-test-{}-{}",
+            std::process::id(),
+            dir.path().file_name().unwrap().to_string_lossy()
+        );
+        let limit = Duration::from_secs(60);
+        let start = || {
+            RunningGuest::start(
+                &id,
+                &guest,
+                BootConfig {
+                    argv: vec!["/bin/sleep".into(), "600".into()],
+                    ..BootConfig::default()
+                },
+                limit,
+            )
+        };
+        let vm = start().await.unwrap();
+        GuestExec::exec(
+            vm.agent(),
+            ExecRequest::sh("printf %s owner-data >/owner-data"),
+        )
+        .await
+        .unwrap()
+        .check("write data in the guest")
+        .unwrap();
+        vm.stop().await.unwrap();
+
+        let vm = start().await.unwrap();
+        let data = GuestExec::exec(vm.agent(), ExecRequest::sh("cat /owner-data"))
+            .await
+            .unwrap()
+            .check("read data after the guest restarts")
+            .unwrap();
+        vm.stop().await.unwrap();
+        assert_eq!(data.stdout, b"owner-data");
     }
 }
