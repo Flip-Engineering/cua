@@ -21,6 +21,8 @@ use super::agent::Agent;
 mod disk;
 pub use disk::raw_to_vhdx;
 pub mod platform;
+mod release;
+pub use release::GuestAssets;
 
 type Handle = *mut c_void;
 type OperationCallback = Option<unsafe extern "system" fn(Handle, *mut c_void)>;
