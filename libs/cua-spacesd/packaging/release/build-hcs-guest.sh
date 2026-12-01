@@ -13,7 +13,17 @@ mkdir -p "$work" "$out"
 source_dir="$work/source"
 stage="$work/stage"
 
-file "$init" | grep -q 'x86-64.*statically linked'
+# Static PIE is also valid for PID 1. Check ELF metadata directly.
+if ! LC_ALL=C readelf -h "$init" | grep -E 'Machine:.*X86-64$'; then
+  echo "expected an x86-64 ELF guest init: $init" >&2
+  exit 1
+fi
+program_headers=$(readelf -lW "$init")
+dynamic_section=$(readelf -dW "$init")
+if [[ "$program_headers" == *INTERP* || "$dynamic_section" == *NEEDED* ]]; then
+  echo "guest init requires a dynamic loader or libraries: $init" >&2
+  exit 1
+fi
 git init -q "$source_dir"
 git -C "$source_dir" fetch -q --depth=1 "$source_url" "refs/tags/$tag"
 test "$(git -C "$source_dir" rev-parse 'FETCH_HEAD^{commit}')" = "$revision"
