@@ -23,6 +23,12 @@ use serde::{Deserialize, Serialize};
 /// The vsock port the init listens on.
 pub const PORT: u32 = 1024;
 
+/// Kernel command-line word for the Hyper-V storage controller.
+///
+/// Its first SCSI attachment is a read-only base image and its second is the
+/// Space's writable disk. Other monitors keep their existing virtio layout.
+pub const HCS_SCSI_LAYOUT: &str = "cua.block=scsi";
+
 /// The guest's address on its point-to-point link (the same in every VM).
 pub const GUEST_IP: &str = "172.16.0.2";
 /// The host side of the link (the guest's gateway).
