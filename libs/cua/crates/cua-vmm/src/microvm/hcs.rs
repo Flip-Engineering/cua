@@ -116,6 +116,7 @@ pub struct ComputeCore {
     create: CreateSystem,
     close_system: CloseHandle,
     start: ChangeSystem,
+    system_properties: ChangeSystem,
     shutdown: ChangeSystem,
     terminate: ChangeSystem,
 }
@@ -149,6 +150,9 @@ impl ComputeCore {
                 create: std::mem::transmute::<_, CreateSystem>(get(c"HcsCreateComputeSystem")?),
                 close_system: std::mem::transmute::<_, CloseHandle>(get(c"HcsCloseComputeSystem")?),
                 start: std::mem::transmute::<_, ChangeSystem>(get(c"HcsStartComputeSystem")?),
+                system_properties: std::mem::transmute::<_, ChangeSystem>(get(
+                    c"HcsGetComputeSystemProperties",
+                )?),
                 shutdown: std::mem::transmute::<_, ChangeSystem>(get(c"HcsShutDownComputeSystem")?),
                 terminate: std::mem::transmute::<_, ChangeSystem>(get(
                     c"HcsTerminateComputeSystem",
@@ -209,6 +213,27 @@ pub struct System<'a> {
 }
 
 impl System<'_> {
+    /// The running VM's GUID (the Hyper-V socket destination, not the HCS name).
+    pub fn runtime_id(&self, timeout: Duration) -> Result<String> {
+        let operation = self.core.operation()?;
+        // SAFETY: both handles are live. A null query asks for the basic properties.
+        let status = unsafe {
+            (self.core.system_properties)(
+                self.handle.as_ptr(),
+                operation.handle.as_ptr(),
+                ptr::null(),
+            )
+        };
+        let name = "HcsGetComputeSystemProperties";
+        Document(ptr::null_mut()).check(name, status)?;
+        let doc = operation.document(name, timeout)?;
+        let properties: Value = serde_json::from_str(&doc.text())?;
+        properties["RuntimeId"]
+            .as_str()
+            .map(str::to_owned)
+            .ok_or_else(|| VmmError::other("HCS did not return the VM RuntimeId"))
+    }
+
     pub fn start(&self, timeout: Duration) -> Result<()> {
         self.run(self.core.start, "HcsStartComputeSystem", timeout)
     }
@@ -245,12 +270,18 @@ struct Operation<'a> {
 
 impl Operation<'_> {
     fn wait(&self, name: &str, timeout: Duration) -> Result<()> {
+        self.document(name, timeout).map(|_| ())
+    }
+
+    fn document(&self, name: &str, timeout: Duration) -> Result<Document> {
         // Reserve MAX for the Win32 INFINITE sentinel.
         let ms = timeout.as_millis().min(u128::from(u32::MAX - 1)) as u32;
         let mut output = ptr::null_mut();
         // SAFETY: the operation and the output pointer remain valid for the call.
         let status = unsafe { (self.core.wait)(self.handle.as_ptr(), ms, &mut output) };
-        Document(output).check(name, status)
+        let document = Document(output);
+        document.check(name, status)?;
+        Ok(document)
     }
 }
 
