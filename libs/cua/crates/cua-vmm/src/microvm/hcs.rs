@@ -27,6 +27,7 @@ mod release;
 pub use release::GuestAssets;
 mod runtime;
 pub use runtime::HcsRuntime;
+pub mod security;
 pub mod service;
 
 type Handle = *mut c_void;
