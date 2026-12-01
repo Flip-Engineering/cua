@@ -116,6 +116,8 @@ pub struct JoinConfig {
     /// each reconnect): the machine reads its pending deletions then (see
     /// [`pending_deletions`]).
     pub dialing: Option<Arc<tokio::sync::Notify>>,
+    /// Signaled when a dial, a heartbeat, or a deliberate retry wait progresses.
+    pub progress: Option<Arc<tokio::sync::Notify>>,
 }
 
 impl JoinConfig {
@@ -141,6 +143,13 @@ impl JoinConfig {
             account: Arc::default(),
             phone_support: true,
             dialing: None,
+            progress: None,
+        }
+    }
+
+    fn mark_progress(&self) {
+        if let Some(progress) = &self.progress {
+            progress.notify_one();
         }
     }
 }
@@ -238,19 +247,21 @@ fn current_token(config: &JoinConfig) -> String {
 /// How often a token file is re-read while waiting out 401s.
 const TOKEN_POLL: Duration = Duration::from_secs(2);
 
-/// Waits `delay`, or until the token changes (`cua host setup` rotated it)
-/// when it comes from a file. Returns false on shutdown.
-async fn wait_for_token_change(
+/// Waits `delay`, or until the rejected token changes. Returns false on shutdown.
+async fn wait_before_retry(
     config: &JoinConfig,
-    stale: &str,
+    rejected_token: Option<&str>,
     delay: Duration,
     shutdown: &CancellationToken,
 ) -> bool {
-    let deadline = tokio::time::Instant::now() + delay;
+    let started = tokio::time::Instant::now();
     loop {
-        let left = deadline.saturating_duration_since(tokio::time::Instant::now());
-        let step = if config.relay_token_file.is_some() {
+        config.mark_progress();
+        let left = delay.saturating_sub(started.elapsed());
+        let step = if rejected_token.is_some() && config.relay_token_file.is_some() {
             left.min(TOKEN_POLL)
+        } else if config.progress.is_some() {
+            left.min(Duration::from_secs(15))
         } else {
             left
         };
@@ -258,7 +269,9 @@ async fn wait_for_token_change(
             _ = tokio::time::sleep(step) => {}
             _ = shutdown.cancelled() => return false,
         }
-        if tokio::time::Instant::now() >= deadline || current_token(config) != stale {
+        if started.elapsed() >= delay
+            || rejected_token.is_some_and(|token| current_token(config) != token)
+        {
             return true;
         }
     }
@@ -289,6 +302,7 @@ pub async fn run(config: JoinConfig, shutdown: CancellationToken) {
     let mut unauthorized = 0u32;
     let mut stale = String::new();
     loop {
+        config.mark_progress();
         if let Some(dialing) = &config.dialing {
             dialing.notify_one();
         }
@@ -335,7 +349,7 @@ pub async fn run(config: JoinConfig, shutdown: CancellationToken) {
                     rand::thread_rng().gen_range(0.0..=1.0),
                 );
                 tracing::info!(delay = ?d, "reconnecting to the relay");
-                if !wait_for_token_change(&config, &token, d, &shutdown).await {
+                if !wait_before_retry(&config, Some(&token), d, &shutdown).await {
                     return;
                 }
                 continue;
@@ -357,9 +371,8 @@ pub async fn run(config: JoinConfig, shutdown: CancellationToken) {
             }
         };
         tracing::info!(?delay, "reconnecting to the relay");
-        tokio::select! {
-            _ = tokio::time::sleep(delay) => {}
-            _ = shutdown.cancelled() => return,
+        if !wait_before_retry(&config, None, delay, &shutdown).await {
+            return;
         }
     }
 }
@@ -423,7 +436,7 @@ pub async fn session(config: &JoinConfig, shutdown: &CancellationToken) -> Sessi
             tokio::spawn(splice(stream, local));
         }
     };
-    let heartbeat = heartbeat(handle.clone(), config.heartbeat);
+    let heartbeat = heartbeat(handle.clone(), config);
     let end = tokio::select! {
         _ = shutdown.cancelled() => SessionEnd::Shutdown,
         result = &mut driver => SessionEnd::Lost(match result {
@@ -598,7 +611,8 @@ async fn splice(stream: yamux::Stream, local: SocketAddr) {
 
 /// Opens a stream every `interval`, writes one byte and expects it back.
 /// Returns the failure reason.
-async fn heartbeat(handle: mux::MuxHandle, interval: Duration) -> String {
+async fn heartbeat(handle: mux::MuxHandle, config: &JoinConfig) -> String {
+    let interval = config.heartbeat;
     let mut misses = 0u32;
     loop {
         tokio::time::sleep(interval).await;
@@ -624,7 +638,10 @@ async fn heartbeat(handle: mux::MuxHandle, interval: Duration) -> String {
         // A busy tunnel (a multi-GiB transfer shares the one WebSocket) can
         // delay the echo; only a dead link fails twice in a row.
         match tokio::time::timeout(heartbeat_deadline(interval), probe).await {
-            Ok(Ok(())) => misses = 0,
+            Ok(Ok(())) => {
+                config.mark_progress();
+                misses = 0;
+            }
             Ok(Err(e)) => return format!("heartbeat failed: {e}"),
             Err(_) => {
                 misses += 1;

@@ -16,6 +16,8 @@ mod embedded_driver;
 mod legacy;
 mod phone;
 #[cfg(target_os = "linux")]
+mod relay_watchdog;
+#[cfg(target_os = "linux")]
 mod volume_mount;
 
 use std::net::SocketAddr;
@@ -1044,6 +1046,10 @@ async fn serve(args: ServeArgs, join: Option<JoinArgs>) -> Result<Exit, BoxError
         join_config.version = env!("CARGO_PKG_VERSION").into();
         join_config.heartbeat = Duration::from_secs(join.heartbeat_secs.max(2));
         join_config.relay_token_file = join.relay_token_file.clone();
+        #[cfg(target_os = "linux")]
+        {
+            join_config.progress = relay_watchdog::start(shutdown.clone());
+        }
         if let Some(pinned) = &join.relay_jwks {
             join_config.account.pin_jwks_file(pinned)?;
         }
