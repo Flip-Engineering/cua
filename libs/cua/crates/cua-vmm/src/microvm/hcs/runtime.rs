@@ -29,6 +29,8 @@ struct Saved {
     cpus: u32,
     disk_gb: u32,
     ports: Vec<u16>,
+    #[serde(default)]
+    probes: Vec<Probe>,
 }
 
 struct Live {
@@ -118,6 +120,7 @@ impl HcsRuntime {
                 .unwrap_or(crate::microvm::DEFAULT_DISK_GB)
                 .max(1),
             ports: spec.ports.clone(),
+            probes: spec.probes.clone(),
         };
         self.save(&spec.name, &saved)?;
         Ok(saved)
@@ -179,9 +182,14 @@ impl HcsRuntime {
         VmmError::Unsupported { backend: "hcs", op }
     }
 
-    async fn probes(agent: &Agent, spec: &StartSpec, endpoints: &Endpoints) -> Result<()> {
+    async fn probes(
+        agent: &Agent,
+        spec: &StartSpec,
+        probes: &[Probe],
+        endpoints: &Endpoints,
+    ) -> Result<()> {
         let deadline = tokio::time::Instant::now() + spec.ready_timeout;
-        for probe in &spec.probes {
+        for probe in probes {
             loop {
                 let ready = match probe {
                     Probe::Tcp { port } => agent.listening(*port).await.unwrap_or(false),
@@ -290,7 +298,7 @@ impl Runtime for HcsRuntime {
             ports,
             ..Endpoints::default()
         };
-        Self::probes(vm.agent(), spec, &endpoints).await?;
+        Self::probes(vm.agent(), spec, &saved.probes, &endpoints).await?;
         let instance = self.instance(name, endpoints.clone());
         self.live.lock().await.insert(
             name.clone(),
@@ -307,6 +315,15 @@ impl Runtime for HcsRuntime {
         let lock = self.images.lock_for(name);
         let _guard = lock.lock().await;
         self.stop_locked(name).await
+    }
+
+    async fn resume(&self, name: &str) -> Result<Instance> {
+        let mut spec = StartSpec::new(name, ImageSource::Existing);
+        spec.network = Some(crate::network::NetworkSettings {
+            preset: crate::network::NetworkPreset::None,
+            ..Default::default()
+        });
+        self.start(&spec).await
     }
 
     async fn list(&self) -> Result<Vec<InstanceSummary>> {

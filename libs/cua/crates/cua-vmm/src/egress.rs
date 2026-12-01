@@ -2226,6 +2226,7 @@ mod tests {
             | BackendKind::Container
             | BackendKind::Managed
             | BackendKind::Firecracker
+            | BackendKind::Hcs
             | BackendKind::Containerization
             | BackendKind::Vz => BACKENDS.contains(&b),
         };
