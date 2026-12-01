@@ -127,20 +127,7 @@ impl Journal {
             }
             std::fs::TryLockError::Error(e) => e.into(),
         })?;
-        let saved = match std::fs::read(&path) {
-            Ok(data) => {
-                let saved: Saved = serde_json::from_slice(&data)?;
-                if saved.version != 1 || saved.migration != migration {
-                    return Err(Error::invalid(
-                        "journal belongs to a different migration or uses an unsupported format",
-                    ));
-                }
-                check_source(&migration, &saved.source)?;
-                Some(saved)
-            }
-            Err(e) if e.kind() == io::ErrorKind::NotFound => None,
-            Err(e) => return Err(e.into()),
-        };
+        let saved = read_saved(&path, &migration)?;
         Ok(Self {
             path,
             migration,
@@ -152,6 +139,24 @@ impl Journal {
     /// The latest durable checkpoint, or no migration yet.
     pub fn phase(&self) -> Option<Phase> {
         self.saved.as_ref().map(|saved| saved.phase)
+    }
+
+    /// Inspect a checkpoint without acquiring a lock or creating any file.
+    pub fn inspect(path: &Path, migration: &Migration) -> Result<Option<Phase>> {
+        Ok(read_saved(path, migration)?.map(|saved| saved.phase))
+    }
+
+    /// Clear an undone journal after its destination has been archived.
+    pub fn reset_undone(&mut self) -> Result<()> {
+        if self.phase() != Some(Phase::Undone) {
+            return Err(Error::invalid(
+                "only an undone owner migration can be reset",
+            ));
+        }
+        std::fs::remove_file(&self.path)?;
+        File::open(self.path.parent().expect("journal parent"))?.sync_all()?;
+        self.saved = None;
+        Ok(())
     }
 
     /// Source inventory captured before the migration changed any VM power.
@@ -212,6 +217,22 @@ impl Journal {
     }
 }
 
+fn read_saved(path: &Path, migration: &Migration) -> Result<Option<Saved>> {
+    let data = match std::fs::read(path) {
+        Ok(data) => data,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e.into()),
+    };
+    let saved: Saved = serde_json::from_slice(&data)?;
+    if saved.version != 1 || saved.migration != *migration {
+        return Err(Error::invalid(
+            "journal belongs to a different migration or uses an unsupported format",
+        ));
+    }
+    check_source(migration, &saved.source)?;
+    Ok(Some(saved))
+}
+
 fn check_source(migration: &Migration, source: &[OwnerVm]) -> Result<()> {
     let mut names = std::collections::HashSet::new();
     for vm in source {
@@ -251,6 +272,8 @@ mod tests {
             runtime: "lume".into(),
             recorded_power: PowerState::Running,
         }];
+        assert_eq!(Journal::inspect(&path, &migration).unwrap(), None);
+        assert!(!path.with_extension("lock").exists());
         {
             let mut journal = Journal::open(&path, migration.clone()).unwrap();
             assert_eq!(journal.phase(), None);
@@ -276,12 +299,21 @@ mod tests {
 
         let mismatch = Migration {
             to: home.path().join("other-destination"),
-            ..migration
+            ..migration.clone()
         };
         assert!(matches!(
             Journal::open(&path, mismatch),
             Err(Error::InvalidArgument(reason))
                 if reason == "journal belongs to a different migration or uses an unsupported format"
         ));
+        assert_eq!(
+            Journal::inspect(&path, &migration).unwrap(),
+            Some(Phase::Undone)
+        );
+        let mut journal = Journal::open(&path, migration.clone()).unwrap();
+        journal.reset_undone().unwrap();
+        assert_eq!(Journal::inspect(&path, &migration).unwrap(), None);
+        journal.prepare(source).unwrap();
+        assert_eq!(journal.phase(), Some(Phase::Prepared));
     }
 }

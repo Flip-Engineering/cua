@@ -65,39 +65,117 @@ pub async fn run(args: &Args, out: &mut dyn Write) -> Result<i32> {
         requested_primary: args.primary.clone(),
     };
     let source = Provider::at(&migration.from);
-    if matches!(args.mode, Mode::Inventory | Mode::Check) {
+    let target = Provider::at(&migration.to);
+    if matches!(args.mode, Mode::Inventory) {
         let vms = inventory(&migration.from, &migration.owner_prefix)?;
-        if matches!(args.mode, Mode::Inventory) {
-            for vm in vms {
-                let power = if vm.runtime == "lume" {
-                    source.power(&vm).await?
-                } else {
-                    vm.recorded_power
-                };
-                writeln!(out, "{} {} {}", vm.id, vm.name, power.as_str())
-                    .map_err(crate::util::internal)?;
-            }
-        } else {
-            check(&migration, &source, &vms).await?;
+        for vm in vms {
+            let power = if vm.runtime == "lume" {
+                source.power(&vm).await?
+            } else {
+                vm.recorded_power
+            };
+            writeln!(out, "{} {} {}", vm.id, vm.name, power.as_str())
+                .map_err(crate::util::internal)?;
         }
         return Ok(0);
     }
-    let target = Provider::at(&migration.to);
+    let identity = migration_identity(&args.journal)?;
+    if matches!(args.mode, Mode::Check) {
+        let vms = inventory(&migration.from, &migration.owner_prefix)?;
+        let retry = Journal::inspect(&args.journal, &migration)? == Some(Phase::Undone);
+        check(&migration, &source, &target, &vms, retry, &identity).await?;
+        return Ok(0);
+    }
     let mut journal = Journal::open(&args.journal, migration.clone())?;
     if matches!(args.mode, Mode::Undo) {
         undo(&source, &target, &mut journal, &migration.requested_primary).await?;
         return Ok(0);
     }
-    if journal.phase().is_none() {
+    let retry = journal.phase() == Some(Phase::Undone);
+    if journal.phase().is_none() || retry {
         let mut vms = inventory(&migration.from, &migration.owner_prefix)?;
-        check(&migration, &source, &vms).await?;
+        check(&migration, &source, &target, &vms, retry, &identity).await?;
         for vm in &mut vms {
             vm.recorded_power = source.power(vm).await?;
         }
+        if retry {
+            if target.home.join(PROVIDER_ORIGIN).is_file() {
+                retire(target.home, "provider", &identity)?;
+            }
+            retire(
+                &args.journal.with_extension("owner-files"),
+                "owner-files",
+                &identity,
+            )?;
+            journal.reset_undone()?;
+        }
         journal.prepare(vms)?;
     }
-    apply(&source, &target, &mut journal, &migration, &args.journal).await?;
+    apply(
+        &source,
+        &target,
+        &mut journal,
+        &migration,
+        &args.journal,
+        &identity,
+    )
+    .await?;
     Ok(0)
+}
+
+const PROVIDER_ORIGIN: &str = ".cua-owner-migration";
+
+fn migration_identity(journal: &Path) -> Result<String> {
+    let parent = journal
+        .parent()
+        .ok_or_else(|| invalid("missing journal parent"))?;
+    let name = journal
+        .file_name()
+        .ok_or_else(|| invalid("missing journal name"))?;
+    let path = parent
+        .canonicalize()
+        .map_err(crate::util::internal)?
+        .join(name);
+    let path = path
+        .to_str()
+        .ok_or_else(|| invalid("the journal path must be UTF-8"))?;
+    Ok(format!("{:x}", Sha256::digest(path.as_bytes())))
+}
+
+fn retire(path: &Path, kind: &str, identity: &str) -> Result<()> {
+    if !path.try_exists().map_err(crate::util::internal)? {
+        return Ok(());
+    }
+    if !fs::symlink_metadata(path).is_ok_and(|meta| meta.is_dir())
+        || !fs::read_to_string(path.join(PROVIDER_ORIGIN)).is_ok_and(|origin| origin == identity)
+    {
+        return Err(invalid(format!(
+            "{} does not belong to this migration",
+            path.display()
+        )));
+    }
+    let parent = path
+        .parent()
+        .ok_or_else(|| invalid("cannot archive migration state"))?;
+    let archive = tempfile::Builder::new()
+        .prefix(".cua-owner-migration-")
+        .tempdir_in(parent)
+        .map_err(crate::util::internal)?
+        .keep();
+    if let Err(error) = fs::rename(path, archive.join(kind)) {
+        let _ = fs::remove_dir(&archive);
+        return Err(crate::util::internal(error));
+    }
+    File::open(&archive)
+        .and_then(|file| file.sync_all())
+        .and_then(|_| File::open(parent))
+        .and_then(|file| file.sync_all())
+        .map_err(crate::util::internal)?;
+    eprintln!(
+        "previous migration {kind} retained in {}",
+        archive.display()
+    );
+    Ok(())
 }
 
 fn invalid(reason: impl Into<String>) -> CuaError {
@@ -252,12 +330,34 @@ impl<'a> Provider<'a> {
     }
 }
 
-async fn check(migration: &Migration, source: &Provider<'_>, vms: &[OwnerVm]) -> Result<()> {
+async fn check(
+    migration: &Migration,
+    source: &Provider<'_>,
+    target: &Provider<'_>,
+    vms: &[OwnerVm],
+    retry: bool,
+    identity: &str,
+) -> Result<()> {
     let primary = select_primary(vms, &migration.requested_primary)?;
-    let target = Provider::at(&migration.to);
-    if !Registry::new(&migration.to).list()?.is_empty()
-        || target.active_socket()?.is_some()
-        || Store::read(&target.lume_root).map_err(vmm)?.is_some()
+    let owned_retired = retry
+        && target.home.is_dir()
+        && fs::read_to_string(target.home.join(PROVIDER_ORIGIN))
+            .is_ok_and(|origin| origin == identity)
+        && !target.lume.client().reachable().await;
+    let occupied = if target.home.is_dir() {
+        fs::read_dir(target.home)
+            .map_err(crate::util::internal)?
+            .next()
+            .is_some()
+    } else {
+        false
+    };
+    if target.active_socket()?.is_some()
+        || if retry && target.home.exists() {
+            occupied && !owned_retired
+        } else {
+            occupied
+        }
     {
         return Err(invalid(
             "the destination is already in use by a Cua provider",
@@ -309,6 +409,7 @@ async fn apply(
     journal: &mut Journal,
     migration: &Migration,
     journal_path: &Path,
+    identity: &str,
 ) -> Result<()> {
     let vms = journal.source().expect("prepared migration").to_vec();
     let primary = select_primary(&vms, &migration.requested_primary)?;
@@ -321,11 +422,10 @@ async fn apply(
         ));
     }
     let archive_dir = journal_path.with_extension("owner-files");
-    let journal_location = journal_path
-        .to_str()
-        .ok_or_else(|| invalid("the journal path must be UTF-8"))?;
-    let identity = format!("{:x}", Sha256::digest(journal_location.as_bytes()));
     if journal.phase() == Some(Phase::Prepared) {
+        if vms.iter().any(|vm| Some(vm) != primary) {
+            prepare_archives(&archive_dir, identity)?;
+        }
         for vm in vms.iter().filter(|vm| Some(*vm) != primary) {
             let path = archive_dir.join(format!("{}.tar", vm.name));
             if !path.is_file() {
@@ -346,12 +446,14 @@ async fn apply(
         journal.advance(Phase::SourceStopped)?;
     }
     if journal.phase() == Some(Phase::SourceStopped) {
+        cua_home::write_private(&target.home.join(PROVIDER_ORIGIN), identity.as_bytes())
+            .map_err(crate::util::internal)?;
         let store = Store::prepare(&target.lume_root).map_err(vmm)?;
         if let Some(vm) = primary {
             copy_disk(
                 &source.bundle(&vm.name).await?,
                 &store.vm_dir().join(&vm.name),
-                &identity,
+                identity,
             )
             .await?;
             copy_registration(source, target, vm)?;
@@ -375,13 +477,38 @@ async fn apply(
                     vm,
                     other,
                     &archive_dir.join(format!("{}.tar", other.name)),
-                    &identity,
+                    identity,
                 )
                 .await?;
             }
         }
         journal.advance(Phase::Applied)?;
     }
+    Ok(())
+}
+
+fn prepare_archives(path: &Path, identity: &str) -> Result<()> {
+    if path.try_exists().map_err(crate::util::internal)? {
+        if fs::symlink_metadata(path).is_ok_and(|meta| meta.is_dir())
+            && fs::read_to_string(path.join(PROVIDER_ORIGIN)).is_ok_and(|marker| marker == identity)
+        {
+            return Ok(());
+        }
+        return Err(invalid("the owner file archive directory already exists"));
+    }
+    let parent = path
+        .parent()
+        .ok_or_else(|| invalid("missing archive parent"))?;
+    let stage = tempfile::tempdir_in(parent).map_err(crate::util::internal)?;
+    cua_home::write_private(&stage.path().join(PROVIDER_ORIGIN), identity.as_bytes())
+        .map_err(crate::util::internal)?;
+    File::open(stage.path())
+        .and_then(|file| file.sync_all())
+        .map_err(crate::util::internal)?;
+    fs::rename(stage.path(), path).map_err(crate::util::internal)?;
+    File::open(parent)
+        .and_then(|file| file.sync_all())
+        .map_err(crate::util::internal)?;
     Ok(())
 }
 
@@ -618,6 +745,31 @@ async fn run_child(cmd: &mut Command, step: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn retry_retains_owned_files_and_refuses_unrelated_directories() {
+        let parent = tempfile::tempdir().unwrap();
+        let unrelated = parent.path().join("unrelated");
+        fs::create_dir(&unrelated).unwrap();
+        assert!(matches!(
+            retire(&unrelated, "provider", "journal"),
+            Err(CuaError::InvalidArgument(reason)) if reason.ends_with("does not belong to this migration")
+        ));
+        assert!(unrelated.is_dir());
+        let files = parent.path().join("files");
+        prepare_archives(&files, "journal").unwrap();
+        fs::write(files.join("retained"), b"owner data").unwrap();
+        prepare_archives(&files, "journal").unwrap();
+        retire(&files, "owner-files", "journal").unwrap();
+        assert!(!files.exists());
+        let backup = fs::read_dir(parent.path())
+            .unwrap()
+            .flatten()
+            .map(|entry| entry.path().join("owner-files/retained"))
+            .find(|path| path.is_file())
+            .unwrap();
+        assert_eq!(fs::read(backup).unwrap(), b"owner data");
+    }
 
     #[tokio::test]
     async fn the_vm_bundle_copy_keeps_identity_and_disk_data_across_retry() {
