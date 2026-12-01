@@ -34,6 +34,21 @@ impl Sid {
     }
 
     pub fn lookup(account: &str) -> Result<Self> {
+        Self::lookup_account(account).map(|(sid, _)| sid)
+    }
+
+    /// An owner discovery grant must identify one Windows user account.
+    pub fn lookup_owner(account: &str) -> Result<Self> {
+        let (sid, use_kind) = Self::lookup_account(account)?;
+        if use_kind != SidTypeUser {
+            return Err(VmmError::invalid(
+                "the My Flip owner must be an individual Windows user account",
+            ));
+        }
+        Ok(sid)
+    }
+
+    fn lookup_account(account: &str) -> Result<(Self, SID_NAME_USE)> {
         let account = wide(OsStr::new(account))?;
         let mut sid_len = 0;
         let mut domain_len = 0;
@@ -78,7 +93,10 @@ impl Sid {
             return Err(io::Error::last_os_error().into());
         }
         let text = Local(text.cast());
-        Ok(Self(String::from_utf16_lossy(wide_slice(text.0.cast()))))
+        Ok((
+            Self(String::from_utf16_lossy(wide_slice(text.0.cast()))),
+            use_kind,
+        ))
     }
 
     pub fn as_str(&self) -> &str {

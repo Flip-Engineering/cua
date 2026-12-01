@@ -70,7 +70,7 @@ struct Install {
 
 impl Install {
     fn at(account: &str) -> Result<Self> {
-        let owner = Sid::lookup(account).map_err(native)?;
+        let owner = Sid::lookup_owner(account).map_err(native)?;
         let key = format!("{:x}", Sha256::digest(owner.as_str().as_bytes()));
         let name = format!("FlipMyFlipHcs-{}", &key[..24]);
         let root = security::program_data().map_err(native)?.join(&name);
