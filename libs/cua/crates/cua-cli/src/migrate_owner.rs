@@ -805,11 +805,22 @@ mod tests {
     #[tokio::test]
     #[ignore = "mounts a private APFS image for native macOS qualification"]
     async fn the_copied_vm_disk_contains_the_original_filesystem_data() {
+        use cua_proto::daemon::v1::Space;
+        use cua_sandbox_core::LocalState;
+        use cua_spaces::registry::Credential;
         use std::process::Command as NativeCommand;
 
         let root = tempfile::tempdir().unwrap();
         let from = root.path().join("source-vm");
-        let to = root.path().join("private-vm");
+        let source_home = root.path().join("source-home");
+        let private_home = root.path().join("private-home");
+        let source = Provider::at(&source_home);
+        let target = Provider::at(&private_home);
+        let store = Store::prepare(&target.lume_root).unwrap();
+        let prefix = "flip-0123456789abcdef0123-";
+        let name = format!("{prefix}primary");
+        let id = format!("local:{name}");
+        let to = store.vm_dir().join(&name);
         let payload = root.path().join("payload");
         let mount = root.path().join("mount");
         for dir in [&from, &payload, &mount] {
@@ -831,7 +842,41 @@ mod tests {
             .unwrap();
         assert!(status.success());
         fs::rename(image, from.join("disk.img")).unwrap();
+
+        StateStore::new(source_home.join("sandboxes"))
+            .save(&SandboxState::Local(LocalState {
+                name: name.clone(),
+                runtime_type: "lume".into(),
+                status: "stopped".into(),
+                ..LocalState::default()
+            }))
+            .unwrap();
+        Registry::new(&source_home)
+            .upsert(
+                Space {
+                    id: id.clone(),
+                    name: "Owner's existing Space".into(),
+                    ..Space::default()
+                },
+                Credential {
+                    token: Some("fixture-guest-token".into()),
+                    ..Credential::default()
+                },
+            )
+            .unwrap();
+        let vm = inventory(&source_home, prefix).unwrap().pop().unwrap();
         copy_disk(&from, &to, "native-apfs-test").await.unwrap();
+        copy_registration(&source, &target, &vm).unwrap();
+        assert_eq!(inventory(&private_home, prefix).unwrap(), vec![vm]);
+        let registry = Registry::new(&private_home);
+        assert_eq!(
+            registry.get(&id).unwrap().unwrap().name,
+            "Owner's existing Space"
+        );
+        assert_eq!(
+            registry.credential(&id).unwrap().unwrap().token.as_deref(),
+            Some("fixture-guest-token")
+        );
         let status = NativeCommand::new("/usr/bin/hdiutil")
             .args(["attach", "-quiet", "-readonly", "-nobrowse", "-mountpoint"])
             .arg(&mount)
