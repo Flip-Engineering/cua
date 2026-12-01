@@ -733,6 +733,7 @@ jobs:
           cli="$CARGO_TARGET_DIR/$TARGET/release/cua-spaces-cli.exe"
           "$cli" host myflip-hcs configure --help
           "$cli" host myflip-hcs undo --help
+          "$cli" host myflip-hcs check-release
       - name: Check the gateway version
         run: |
           "$RUNNER_TEMP/cua-netgw/cua-netgw.exe" -version

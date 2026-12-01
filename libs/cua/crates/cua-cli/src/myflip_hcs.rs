@@ -33,6 +33,9 @@ pub enum Action {
     Configure(Options),
     /// Remove this provider's Windows changes and retain its Space disks.
     Undo(Options),
+    /// Verify the packaged HCS provider can enforce the required host policy.
+    #[command(hide = true)]
+    CheckRelease,
 }
 
 #[derive(Debug, ClapArgs)]
@@ -100,15 +103,7 @@ impl Install {
         if feature.configure().map_err(native)? == Provisioned::RestartNeeded {
             return Ok(11);
         }
-        use cua_vmm::network::{NetworkSupport, Placement, network_support};
-        if !matches!(
-            network_support(cua_vmm::BackendKind::Hcs, "windows", Placement::Local),
-            NetworkSupport::Enforced { .. }
-        ) {
-            return Err(CuaError::Unsupported(
-                "the My Flip HCS provider needs enforced internet-only networking".into(),
-            ));
-        }
+        check_release()?;
         let service = self.service()?;
         service.install().map_err(native)?;
         let sid = Sid::lookup(service.account()).map_err(native)?;
@@ -225,6 +220,7 @@ pub async fn run(action: Action) -> Result<i32> {
     let (configure, options) = match action {
         Action::Configure(options) => (true, options),
         Action::Undo(options) => (false, options),
+        Action::CheckRelease => return check_release().map(|()| 0),
     };
     if !options.state.is_absolute() || !options.release.is_absolute() {
         return Err(CuaError::InvalidArgument(
@@ -302,6 +298,19 @@ pub async fn run(action: Action) -> Result<i32> {
         }
     }
     Ok(0)
+}
+
+fn check_release() -> Result<()> {
+    use cua_vmm::network::{NetworkSupport, Placement, network_support};
+    if !matches!(
+        network_support(cua_vmm::BackendKind::Hcs, "windows", Placement::Local),
+        NetworkSupport::Enforced { .. }
+    ) {
+        return Err(CuaError::Unsupported(
+            "the My Flip HCS provider needs enforced internet-only networking".into(),
+        ));
+    }
+    Ok(())
 }
 
 /// Invoked before Cua starts workers or reads the interactive user's settings.
