@@ -149,42 +149,23 @@ jobs:
     name: linux ${{ matrix.arch }}
     runs-on:
       group: baton2-native-homelab
-      labels: [self-hosted, Linux, X64, baton2-native-linux-x64]
+      labels: [self-hosted, Linux, X64, docker-linux]
     timeout-minutes: 90
-    container:
-      image: ${{ matrix.image }}
+    container: debian:11
     strategy:
       fail-fast: false
       matrix:
         include:
-          - { arch: x86_64, image: "debian:11", target: x86_64-unknown-linux-gnu, profile: release }
-          - { arch: aarch64, image: "arm64v8/debian:11", target: aarch64-unknown-linux-gnu, profile: release }
+          - { arch: x86_64, target: x86_64-unknown-linux-gnu, profile: release }
+          - { arch: aarch64, target: aarch64-unknown-linux-gnu, profile: release }
           # The static headless daemon injected into OCI images (the small
           # `static` profile of libs/cua-spacesd/Cargo.toml).
-          - { arch: x86_64, image: "debian:11", target: x86_64-unknown-linux-musl, profile: static }
-          - { arch: aarch64, image: "arm64v8/debian:11", target: aarch64-unknown-linux-musl, profile: static }
+          - { arch: x86_64, target: x86_64-unknown-linux-musl, profile: static }
+          - { arch: aarch64, target: aarch64-unknown-linux-musl, profile: static }
     defaults:
       run:
         shell: bash
     steps:
-      # The lab's binfmt support runs the ARM64 container. The Actions
-      # runner mounts its own x64 Node executable into that container.
-      - name: Make the Actions runtime available in the ARM64 container
-        if: matrix.arch == 'aarch64'
-        env:
-          DEBIAN_FRONTEND: noninteractive
-        run: |
-          dpkg --add-architecture amd64
-          # Bullseye's live security archive still lists libc6, but its
-          # binary has moved to the signed Debian archive. This bootstrap
-          # runs before checkout, so the source build-deps script is absent.
-          rm -f /etc/apt/sources.list.d/debian.sources
-          cat > /etc/apt/sources.list <<'EOF'
-          deb [check-valid-until=no signed-by=/usr/share/keyrings/debian-archive-keyring.gpg] http://archive.debian.org/debian bullseye main
-          deb [check-valid-until=no signed-by=/usr/share/keyrings/debian-archive-keyring.gpg] http://archive.debian.org/debian-security bullseye-security main
-          EOF
-          apt-get -o Dir::Etc::sourceparts=- -o Acquire::Retries=5 update
-          apt-get -o Dir::Etc::sourceparts=- -o Acquire::Retries=5 install -y --no-install-recommends libc6:amd64 libstdc++6:amd64
       # debian:11 is bare. Without git, actions/checkout downloads the tree
       # through the REST API, which is all the build needs.
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
@@ -192,6 +173,9 @@ jobs:
           ref: ${{ needs.version.outputs.ref }}
       - name: Install build dependencies
         run: bash libs/cua-spacesd/packaging/release/debian-build-deps.sh
+      - name: Set up the ARM64 cross toolchain
+        if: matrix.arch == 'aarch64'
+        run: bash libs/cua-spacesd/packaging/release/setup-linux-arm64.sh ${{ matrix.target }}
       - name: Install protoc
         uses: ./.github/actions/setup-protoc
       - uses: dtolnay/rust-toolchain@1.97.1
@@ -200,10 +184,17 @@ jobs:
       - name: Build
         working-directory: libs/cua-spacesd
         env:
-          # ring's C code for the arm64 musl target: the arm runner has no
-          # aarch64-linux-musl-gcc, but its native musl-gcc builds for it.
-          CC_aarch64_unknown_linux_musl: musl-gcc
-        run: cargo build --locked --profile ${{ matrix.profile }} --target ${{ matrix.target }} -p cua-spacesd --bin cua-spacesd
+          TARGET: ${{ matrix.target }}
+          PROFILE: ${{ matrix.profile }}
+        run: |
+          case "$TARGET" in
+            aarch64-unknown-linux-gnu) zig_target="$TARGET.2.31" ;;
+            aarch64-unknown-linux-musl) zig_target="$TARGET" ;;
+            *) exec cargo build --target "$TARGET" --locked --profile "$PROFILE" -p cua-spacesd --bin cua-spacesd ;;
+          esac
+          # Zig opens the link's object files together. Use the container's allowed limit.
+          ulimit -Sn "$(ulimit -Hn)"
+          cargo zigbuild --target "$zig_target" --locked --profile "$PROFILE" -p cua-spacesd --bin cua-spacesd
       - name: Check glibc floor and static OpenSSL
         if: endsWith(matrix.target, '-gnu')
         working-directory: libs/cua-spacesd
@@ -222,13 +213,17 @@ jobs:
           name: cua-spacesd-${{ matrix.target }}
           path: dist/*
           if-no-files-found: error
+      # The container runs as root and shares the work folder with the jobs that run on
+      # the host as the runner's user. Every file goes back to that user, or the next host
+      # job's checkout cannot empty the folder and fails.
+      - name: Give the work folder back to the runner's user
+        if: always()
+        run: chown -hR "$(stat -c %u:%g "$RUNNER_WORKSPACE")" "$GITHUB_WORKSPACE" "$RUNNER_TEMP"
 
   macos:
     needs: version
     name: macos universal
-    runs-on:
-      group: flip-lab-os
-      labels: [self-hosted, macOS, X64, flip-macos-lab]
+    runs-on: [self-hosted, macOS, X64, flip-macos-lab]
     timeout-minutes: 120
     env:
       # Hoisted so step conditions never read `secrets` directly.
@@ -255,6 +250,23 @@ jobs:
       - uses: dtolnay/rust-toolchain@1.97.1
         with:
           targets: aarch64-apple-darwin, x86_64-apple-darwin
+      # The Opus codec inside cua-spacesd builds with CMake, which the lab guest
+      # does not carry. Kitware's build lives in this job's temp folder only and is
+      # checked by digest. CMake 3: the bundled Opus declares a minimum below 3.5,
+      # which CMake 4 refuses.
+      - name: CMake for this job
+        env:
+          CMAKE_VERSION: "3.31.12"
+          CMAKE_SHA256: "799af7fd545db9bf1b9cfe72f8095880e727a2d4e0df0e3dffc3bc7b95c2d3b0"
+        run: |
+          set -euo pipefail
+          if command -v cmake >/dev/null; then cmake --version | head -n 1; exit 0; fi
+          name="cmake-$CMAKE_VERSION-macos-universal"
+          curl --proto '=https' -fsSL -o "$RUNNER_TEMP/$name.tar.gz" \
+            "https://github.com/Kitware/CMake/releases/download/v$CMAKE_VERSION/$name.tar.gz"
+          echo "$CMAKE_SHA256  $RUNNER_TEMP/$name.tar.gz" | shasum -a 256 -c -
+          tar -xzf "$RUNNER_TEMP/$name.tar.gz" -C "$RUNNER_TEMP"
+          echo "$RUNNER_TEMP/$name/CMake.app/Contents/bin" >> "$GITHUB_PATH"
       - name: Build x86_64 and cross-compile arm64 using the macOS SDK
         working-directory: libs/cua-spacesd
         run: |
@@ -276,9 +288,12 @@ jobs:
             target/aarch64-apple-darwin/release/cua-spacesd \
             target/x86_64-apple-darwin/release/cua-spacesd \
             -output target/universal/cua-spacesd
-          lipo -verify_arch arm64 x86_64 target/universal/cua-spacesd
+          lipo target/universal/cua-spacesd -verify_arch arm64 x86_64
           # .cargo/config.toml links the Swift runtime rpath for both slices.
-          otool -l target/universal/cua-spacesd | grep -A2 LC_RPATH | grep -q /usr/lib/swift
+          for arch in arm64 x86_64; do
+            otool -arch "$arch" -l target/universal/cua-spacesd |
+              grep -A2 LC_RPATH | grep -F '/usr/lib/swift'
+          done
 
       - name: Detect signing configuration
         id: signing
@@ -393,9 +408,7 @@ jobs:
   windows:
     needs: version
     name: windows x86_64
-    runs-on:
-      group: flip-lab-os
-      labels: [self-hosted, Windows, X64, flip-windows-lab]
+    runs-on: [self-hosted, Windows, X64, flip-windows-lab]
     timeout-minutes: 90
     # The Azure Artifact Signing vars live in this environment (as for the
     # Cua Driver release); without it they read empty and signing is skipped.
@@ -416,6 +429,9 @@ jobs:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
         with:
           ref: ${{ needs.version.outputs.ref }}
+      # Keep MSBuild's nested CMake test paths short on the lab runner.
+      - name: Set a short Cargo target directory
+        run: printf 'CARGO_TARGET_DIR=%s/s\n' "$RUNNER_TEMP" >> "$GITHUB_ENV"
       - name: Install protoc
         uses: ./.github/actions/setup-protoc
       - uses: dtolnay/rust-toolchain@1.97.1
@@ -452,7 +468,7 @@ jobs:
           signing-account-name: ${{ vars.AZURE_ARTIFACT_SIGNING_ACCOUNT_NAME }}
           certificate-profile-name: ${{ vars.AZURE_ARTIFACT_SIGNING_CERTIFICATE_PROFILE_NAME }}
           files: |
-            ${{ github.workspace }}\libs\cua-spacesd\target\x86_64-pc-windows-msvc\release\cua-spacesd.exe
+            ${{ env.CARGO_TARGET_DIR }}/${{ env.TARGET }}/release/cua-spacesd.exe
           file-digest: SHA256
           timestamp-rfc3161: http://timestamp.acs.microsoft.com
           timestamp-digest: SHA256
@@ -462,16 +478,16 @@ jobs:
         if: vars.AZURE_CLIENT_ID != '' && vars.AZURE_ARTIFACT_SIGNING_ENDPOINT != ''
         shell: pwsh
         run: |
-          $sig = Get-AuthenticodeSignature -FilePath "libs/cua-spacesd/target/$env:TARGET/release/cua-spacesd.exe"
+          $sig = Get-AuthenticodeSignature -FilePath "$env:CARGO_TARGET_DIR/$env:TARGET/release/cua-spacesd.exe"
           $sig | Format-List Status, StatusMessage, SignerCertificate
           if ($sig.Status -ne 'Valid') { throw "invalid Authenticode signature: $($sig.StatusMessage)" }
       - name: Smoke test
         working-directory: libs/cua-spacesd
-        run: '"target/$TARGET/release/cua-spacesd.exe" --version'
+        run: '"$CARGO_TARGET_DIR/$TARGET/release/cua-spacesd.exe" --version'
       - name: Package
         working-directory: libs/cua-spacesd
         run: |
-          bash packaging/release/package.sh --binary "target/$TARGET/release/cua-spacesd.exe" \
+          bash packaging/release/package.sh --binary "$CARGO_TARGET_DIR/$TARGET/release/cua-spacesd.exe" \
             --target "$TARGET" --out "$GITHUB_WORKSPACE/dist"
       - name: Signing status
         env:

@@ -35,8 +35,11 @@ jobs:
     if: github.repository == 'Flip-Engineering/cua' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
     runs-on:
       group: baton2-native-homelab
-      labels: [self-hosted, Linux, X64, baton2-native-linux-x64]
-    container: ubuntu:24.04
+      labels: [self-hosted, Linux, X64, docker-linux]
+    container:
+      image: ubuntu:24.04
+      # Reap orphaned test children and allow the Spaces scale fixtures' sockets.
+      options: --init --ulimit nofile=65536:65536
     timeout-minutes: 90
     defaults:
       run:
@@ -67,17 +70,38 @@ jobs:
             xauth xvfb
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
         with:
+          fetch-depth: 2
           persist-credentials: false
+      - name: Select the product test suites
+        id: scope
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          full=true
+          if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then
+            changed=$(git -c safe.directory="$GITHUB_WORKSPACE" diff --name-only "$BASE_SHA" HEAD -- \
+              libs/cua libs/cua-driver/rust .cargo rust-toolchain.toml)
+            if [[ -z "$changed" ]]; then full=false; fi
+          fi
+          echo "full=$full" >> "$GITHUB_OUTPUT"
       - name: Check the fork's test runner policy
         run: |
           python3 .github/scripts/check_flip_actions.py static
           python3 -m unittest discover -s .github/scripts/tests -p test_check_flip_actions.py
       - uses: dtolnay/rust-toolchain@4716b85f2fac3e324e64fa2810f6b5c3905760a5 # 1.97.1
       - uses: ./.github/actions/setup-protoc
-      - name: Test the driver and cursor crates
+      - name: Test driver process and timing fixtures
+        if: steps.scope.outputs.full == 'true'
+        env:
+          RUST_TEST_THREADS: "1"
         working-directory: libs/cua-driver/rust
-        run: cargo test --locked --no-fail-fast -p cua-driver -p cua-driver-core -p platform-linux -p cursor-overlay -p cursor-theme-cli
+        run: cargo test --locked --no-fail-fast -p cua-driver -p cua-driver-core
+      - name: Test the Linux platform and cursor crates
+        if: steps.scope.outputs.full == 'true'
+        working-directory: libs/cua-driver/rust
+        run: cargo test --locked --no-fail-fast -p platform-linux -p cursor-overlay -p cursor-theme-cli
       - name: Test the sandbox, VMM and Spaces crates
+        if: steps.scope.outputs.full == 'true'
         working-directory: libs/cua
         run: cargo test --locked --no-fail-fast -p cua-sandbox-core -p cua-vmm -p cua-spaces
       - name: Test the guest daemon

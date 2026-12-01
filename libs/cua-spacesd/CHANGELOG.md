@@ -1,5 +1,11 @@
 # Changelog
 
+## [0.17.3](https://github.com/Flip-Engineering/cua/compare/cua-spacesd-v0.17.2...cua-spacesd-v0.17.3) (2026-12-01)
+
+### Bug Fixes
+
+* **spacesd:** recover when the relay worker exits and feed the systemd watchdog from relay progress ([#10](https://github.com/Flip-Engineering/cua/pull/10)).
+
 ## [0.17.2](https://github.com/trycua/cua/compare/cua-spacesd-v0.17.1...cua-spacesd-v0.17.2) (2026-11-20)
 
 
