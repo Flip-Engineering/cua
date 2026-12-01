@@ -1,6 +1,8 @@
 //! Windows Host Compute Service lifecycle for a Linux VM with private disks.
 
+use std::collections::BTreeMap;
 use std::ffi::{CStr, c_void};
+use std::net::Ipv4Addr;
 use std::os::windows::ffi::OsStrExt as _;
 use std::path::Path;
 use std::ptr::{self, NonNull};
@@ -295,6 +297,18 @@ impl System {
 pub struct RunningGuest {
     system: System,
     agent: Agent,
+    forwards: BTreeMap<u16, PortForward>,
+}
+
+struct PortForward {
+    host_port: u16,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for PortForward {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
 }
 
 impl RunningGuest {
@@ -320,16 +334,47 @@ impl RunningGuest {
         let agent = Agent::hyperv(runtime_id);
         agent.wait(timeout, || true).await?;
         agent.request(&Request::Boot(boot), timeout).await?;
-        Ok(Self { system, agent })
+        Ok(Self {
+            system,
+            agent,
+            forwards: BTreeMap::new(),
+        })
     }
 
     pub fn agent(&self) -> &Agent {
         &self.agent
     }
 
+    /// Publish a requested guest port on an ephemeral host loopback port.
+    pub async fn publish(&mut self, guest_port: u16) -> Result<u16> {
+        if let Some(forward) = self.forwards.get(&guest_port) {
+            return Ok(forward.host_port);
+        }
+        let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
+        let host_port = listener.local_addr()?.port();
+        let agent = self.agent.clone();
+        let task = tokio::spawn(async move {
+            let mut active = tokio::task::JoinSet::new();
+            loop {
+                tokio::select! {
+                    connection = listener.accept(), if active.len() < 128 => {
+                        let Ok((tcp, _)) = connection else { return };
+                        let agent = agent.clone();
+                        active.spawn(async move { agent.forward(guest_port, tcp).await });
+                    }
+                    _ = active.join_next(), if !active.is_empty() => {}
+                }
+            }
+        });
+        self.forwards
+            .insert(guest_port, PortForward { host_port, task });
+        Ok(host_port)
+    }
+
     /// Give the workload time to stop and the filesystem time to sync before
     /// closing the controlling handle. Fall back to HCS if init has exited.
-    pub async fn stop(self) -> Result<()> {
+    pub async fn stop(mut self) -> Result<()> {
+        self.forwards.clear();
         let timeout = Duration::from_secs(15);
         let graceful = self
             .agent
@@ -528,16 +573,34 @@ mod tests {
                 limit,
             )
         };
-        let vm = start().await.unwrap();
+        let mut vm = start().await.unwrap();
         let executor = VsockExec {
             agent: vm.agent().clone(),
         };
         executor
-            .exec(ExecRequest::sh("printf %s owner-data >/owner-data"))
+            .exec(ExecRequest::sh(
+                "printf %s owner-data >/owner-data && /bin/busybox httpd -p 127.0.0.1:8080 -h /",
+            ))
             .await
             .unwrap()
             .check("write data in the guest")
             .unwrap();
+        let port = vm.publish(8080).await.unwrap();
+        assert_eq!(vm.publish(8080).await.unwrap(), port);
+        let mut client = tokio::net::TcpStream::connect((Ipv4Addr::LOCALHOST, port))
+            .await
+            .unwrap();
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        client
+            .write_all(b"GET /owner-data HTTP/1.0\r\n\r\n")
+            .await
+            .unwrap();
+        let mut response = Vec::new();
+        tokio::time::timeout(limit, client.read_to_end(&mut response))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(response.ends_with(b"owner-data"));
         vm.stop().await.unwrap();
 
         let vm = start().await.unwrap();

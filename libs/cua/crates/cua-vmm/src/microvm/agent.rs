@@ -183,6 +183,26 @@ impl Agent {
             .unwrap_or(false))
     }
 
+    /// Carry a host loopback connection to a port on the guest's loopback.
+    #[cfg(windows)]
+    pub(super) async fn forward(&self, port: u16, mut tcp: tokio::net::TcpStream) -> Result<()> {
+        let mut guest = tokio::time::timeout(Duration::from_secs(5), async {
+            let mut guest = self.connect().await?;
+            Self::send(&mut guest, &Request::Forward { port }).await?;
+            let mut line = String::new();
+            guest.read_line(&mut line).await?;
+            let reply: Reply = serde_json::from_str(line.trim())?;
+            if !reply.ok {
+                return Err(VmmError::other(reply.error.unwrap_or_default()));
+            }
+            Ok::<_, VmmError>(guest)
+        })
+        .await
+        .map_err(|_| VmmError::other("the guest did not accept the forwarded port"))??;
+        tokio::io::copy_bidirectional(&mut tcp, &mut guest).await?;
+        Ok(())
+    }
+
     /// Runs `req`, forwarding output to `sink`; returns the exit code.
     pub async fn exec(
         &self,
