@@ -1034,7 +1034,7 @@ jobs:
         run: |
           apt-get update
           apt-get install -y --no-install-recommends \
-            bc bison build-essential ca-certificates cpio file flex git libelf-dev libssl-dev xz-utils
+            bc bison build-essential ca-certificates cpio curl file flex git libelf-dev libssl-dev xz-utils
       - uses: dtolnay/rust-toolchain@1.97.1
         with:
           targets: x86_64-unknown-linux-musl
