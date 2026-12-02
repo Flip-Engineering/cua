@@ -709,6 +709,7 @@ WEB_PACKAGES = [
 # Text CI must keep containing for each local check (checked by --verify-sync).
 SYNC_REFS: List[Tuple[str, str, str]] = [
     # (check id prefix, workflow, text)
+    ("flip-release-docs", "ci-flip-cua.yml", "python3 -B libs/cua-spacesd/packaging/release/document_assets.py --check"),
     ("rust-fmt", "ci-cua-sdk.yml", "-- --check"),
     ("rust-clippy", "ci-cua-sdk.yml", "--all-targets --features cua-daemon/test-fixtures,cua-media-client/media-decode,cua-spaces-cli/contrib-modal -- -D warnings"),
     ("rust-test", "ci-cua-sdk.yml", "CUA_ENV_TEST_SANDBOX: \"1\""),
@@ -737,6 +738,11 @@ REQUIRED_TOOL_CHECKS = set(QUICK_COVERED_IDS.split(",")) if os.environ.get("CUA_
 def static_checks(changes: Changes, ctx: "Context") -> List[Check]:
     checks: List[Check] = []
     add = checks.append
+
+    if changes.touches(r"^libs/cua-spacesd/packaging/release/|^\.github/workflows/ci-flip-cua\.yml$"):
+        command = "python3 -B libs/cua-spacesd/packaging/release/document_assets.py"
+        add(Check("flip-release-docs", "Flip release payload reference", command + " --check",
+                  fix=command, safe_fix=True))
 
     if changes.touches(r"\.(rs|py|ts|tsx|js|mjs|swift|sh)$|^scripts/spdx-headers\.py$"):
         add(Check("spdx", "SPDX headers (FSL)", "python3 scripts/spdx-headers.py --fsl --check",
