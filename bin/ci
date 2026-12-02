@@ -803,7 +803,8 @@ def static_checks(changes: Changes, ctx: "Context") -> List[Check]:
     docs_img = changes.touches(r"^(docs/|skills/|README\.md$|libs/.*README\.md$|libs/cua/crates/cua-image/src/(canonical|resolve)\.rs$|scripts/images/(check-docs-image-refs|doctor_ledger)\.py$|scripts/images/docs-image-refs-baseline\.json$)")
     if docs_img:
         # The Flip fork consumes trycua's published VM images and their doctor receipts.
-        ledger_remote = "https://github.com/trycua/cua.git" if github_repo() == "Flip-Engineering/cua" else "origin"
+        is_flip_fork = (github_repo() or "").lower() == "flip-engineering/cua"
+        ledger_remote = "https://github.com/trycua/cua.git" if is_flip_fork else "origin"
         c = Check("docs-image-refs", "docs image refs have passing doctor reports",
                   f'set -e; l="$(mktemp -d)"; trap \'rm -rf "$l"\' EXIT; '
                   f'git fetch -q {ledger_remote} image-doctor-ledger 2>/dev/null && git archive FETCH_HEAD | tar -x -C "$l" || true; '
