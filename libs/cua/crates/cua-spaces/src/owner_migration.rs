@@ -118,6 +118,8 @@ fn safe_name(name: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
+
     use crate::registry::Credential;
     use cua_proto::daemon::v1::Space;
     use cua_sandbox_core::{LocalState, SandboxState};
@@ -156,8 +158,10 @@ mod tests {
         let unrelated_home = tempfile::tempdir().unwrap();
         let backup = add(home.path(), OWNER, "backup", Some("stopped"));
         let main = add(home.path(), OWNER, "main", Some("running"));
-        add(home.path(), OTHER_OWNER, "main", None);
-        add(unrelated_home.path(), OWNER, "main", None);
+        let other_main = add(home.path(), OTHER_OWNER, "main", Some("suspended"));
+        add(unrelated_home.path(), OWNER, "main", Some("stopped"));
+        let home_before = read_tree(home.path());
+        let unrelated_before = read_tree(unrelated_home.path());
 
         let vms = inventory(home.path(), OWNER).unwrap();
         assert_eq!(vms.len(), 2);
@@ -172,9 +176,65 @@ mod tests {
             Err(Error::InvalidArgument(_))
         ));
         assert!(matches!(
-            select_primary(&vms, &format!("{OTHER_OWNER}main")),
+            select_primary(&vms, &other_main),
             Err(Error::NotFound(_))
         ));
+
+        let other_vms = inventory(home.path(), OTHER_OWNER).unwrap();
+        assert_eq!(other_vms.len(), 1);
+        assert_eq!(other_vms[0].id, format!("local:{other_main}"));
+        assert_eq!(other_vms[0].recorded_power, PowerState::Suspended);
+        assert_eq!(
+            select_primary(&other_vms, &other_main).unwrap(),
+            Some(&other_vms[0])
+        );
+        assert!(matches!(
+            select_primary(&other_vms, &main),
+            Err(Error::NotFound(_))
+        ));
+
+        let unrelated = inventory(unrelated_home.path(), OWNER).unwrap();
+        assert_eq!(unrelated.len(), 1);
+        assert_eq!(unrelated[0].id, format!("local:{main}"));
+        assert_eq!(unrelated[0].recorded_power, PowerState::Stopped);
+        assert_eq!(read_tree(home.path()), home_before);
+        assert_eq!(read_tree(unrelated_home.path()), unrelated_before);
+    }
+
+    fn read_tree(root: &Path) -> Vec<(std::path::PathBuf, Option<Vec<u8>>)> {
+        let mut entries = Vec::new();
+        for entry in fs::read_dir(root).unwrap() {
+            let entry = entry.unwrap();
+            let path = entry.path();
+            if entry.file_type().unwrap().is_dir() {
+                entries.push((path.clone(), None));
+                entries.extend(read_tree(&path));
+            } else {
+                entries.push((path.clone(), Some(fs::read(path).unwrap())));
+            }
+        }
+        entries.sort_unstable_by(|left, right| left.0.cmp(&right.0));
+        entries
+    }
+
+    #[test]
+    fn mismatched_sandbox_state_refuses_only_the_affected_owner() {
+        let home = tempfile::tempdir().unwrap();
+        let name = add(home.path(), OWNER, "main", Some("stopped"));
+        let other = add(home.path(), OTHER_OWNER, "main", Some("stopped"));
+        StateStore::new(home.path().join("sandboxes"))
+            .update(&name, [("name".into(), serde_json::json!(other))].into())
+            .unwrap();
+        let before = read_tree(home.path());
+
+        assert!(matches!(
+            inventory(home.path(), OWNER),
+            Err(Error::InvalidArgument(reason))
+                if reason == format!("sandbox state for local:{name} names a different sandbox")
+        ));
+        let other_vms = inventory(home.path(), OTHER_OWNER).unwrap();
+        assert_eq!(select_primary(&other_vms, "").unwrap().unwrap().name, other);
+        assert_eq!(read_tree(home.path()), before);
     }
 
     #[test]
