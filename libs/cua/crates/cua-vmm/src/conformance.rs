@@ -443,6 +443,17 @@ pub fn entries() -> &'static [Entry] {
             not_runnable: None,
         },
         Entry {
+            id: "hcs-microvm",
+            backend: BackendKind::Hcs,
+            kind: "microvm",
+            runtime: "hcs",
+            hosts: &["windows"],
+            guest: "linux",
+            needs: "a Windows x86-64 host with Virtual Machine Platform and the My Flip HCS provider",
+            cases: &[Case::Policy],
+            not_runnable: Some("the My Flip HCS provider needs enforced internet-only networking"),
+        },
+        Entry {
             id: "qemu-docker",
             backend: BackendKind::QemuDocker,
             kind: "vm",

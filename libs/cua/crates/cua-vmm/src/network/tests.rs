@@ -463,6 +463,7 @@ fn golden_support_table() {
         (BackendKind::Container, "E", "E", "E"),
         (BackendKind::Managed, "E", "E", "E"),
         (BackendKind::Firecracker, "E", "R", "N"),
+        (BackendKind::Hcs, "R", "R", "N"),
         (BackendKind::Containerization, "R", "R", "R"),
         (BackendKind::Vz, "R", "E", "R"),
     ];
