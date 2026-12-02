@@ -103,7 +103,6 @@ impl Install {
         if feature.configure().map_err(native)? == Provisioned::RestartNeeded {
             return Ok(11);
         }
-        check_release()?;
         let service = self.service()?;
         service.install().map_err(native)?;
         let sid = Sid::lookup(service.account()).map_err(native)?;
@@ -226,6 +225,10 @@ pub async fn run(action: Action) -> Result<i32> {
         return Err(CuaError::InvalidArgument(
             "the state and release paths must be absolute".into(),
         ));
+    }
+    if configure {
+        // Reject an ineligible build before asking for elevation or opening the feature journal.
+        check_release()?;
     }
     let install = Install::at(&options.owner)?;
     let admin = is_admin();
@@ -458,4 +461,32 @@ fn native(error: cua_vmm::VmmError) -> CuaError {
 
 fn local(error: impl std::fmt::Display) -> CuaError {
     CuaError::Internal(error.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn ineligible_configure_refuses_before_owner_lookup_or_state_creation() {
+        let Err(CuaError::Unsupported(reason)) = check_release() else {
+            return;
+        };
+        let fixture = tempfile::tempdir().unwrap();
+        let state = fixture.path().join("state");
+        let release = fixture.path().join("release");
+        let result = run(Action::Configure(Options {
+            state: state.clone(),
+            release,
+            // A malformed owner and a missing staged binary make this safe even
+            // if the provider eligibility check moves back into the installer.
+            owner: "invalid\0owner".into(),
+            elevated_helper: false,
+        }))
+        .await;
+
+        assert!(matches!(result, Err(CuaError::Unsupported(actual)) if actual == reason));
+        assert!(!state.exists());
+        assert_eq!(fs::read_dir(fixture.path()).unwrap().count(), 0);
+    }
 }
