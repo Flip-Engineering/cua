@@ -92,6 +92,8 @@ pub use cua_spaces_contract::names;
 pub mod named_volumes;
 pub mod network;
 pub mod operator;
+/// Read-only source discovery for moving an owner's Spaces between providers.
+pub mod owner_migration;
 pub mod pool_checkpoints;
 pub mod prewarm;
 pub mod quarantine;
