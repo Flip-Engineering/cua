@@ -1,52 +1,21 @@
-name: "CI: Flip Cua tests"
+name: "CI: Flip Cua relay comparison"
 
 on:
-  pull_request:
-    paths:
-      - "libs/cua-driver/rust/**"
-      - "libs/cua/**"
-      - "libs/cua-spacesd/**"
-      - ".github/workflows/ci-flip-cua.yml"
-      - ".github/workflows/cd-cua-spacesd.yml"
-      - "libs/flip-qemu/**"
-      - "libs/flip-runsc/**"
-      - ".github/flip-active-workflows.txt"
-      - ".github/scripts/check_flip_actions.py"
-      - ".github/scripts/tests/test_check_flip_actions.py"
-  push:
-    branches: [main]
-    paths:
-      - "libs/cua-driver/rust/**"
-      - "libs/cua/**"
-      - "libs/cua-spacesd/**"
-      - ".github/workflows/ci-flip-cua.yml"
-      - ".github/workflows/cd-cua-spacesd.yml"
-      - "libs/flip-qemu/**"
-      - "libs/flip-runsc/**"
-      - ".github/flip-active-workflows.txt"
-      - ".github/scripts/check_flip_actions.py"
-      - ".github/scripts/tests/test_check_flip_actions.py"
   workflow_dispatch:
 
 permissions:
   contents: read
 
-concurrency:
-  group: flip-cua-tests-${{ github.ref }}
-  cancel-in-progress: true
-
 jobs:
-  tests:
-    # Self-hosted runners must only execute code from this repository's branches.
-    if: github.repository == 'Flip-Engineering/cua' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
+  paired:
+    if: github.repository == 'Flip-Engineering/cua' && github.ref == 'refs/heads/flip/diagnose-cuacmd-relay-pair'
     runs-on:
       group: baton2-native-homelab
       labels: [self-hosted, Linux, X64, docker-linux]
     container:
       image: ubuntu:24.04
-      # Reap orphaned test children and allow the Spaces scale fixtures' sockets.
       options: --init --ulimit nofile=65536:65536
-    timeout-minutes: 90
+    timeout-minutes: 65
     defaults:
       run:
         shell: bash
@@ -54,16 +23,11 @@ jobs:
       CARGO_BUILD_JOBS: "4"
       CARGO_INCREMENTAL: "0"
       CARGO_PROFILE_TEST_DEBUG: "0"
+      CARGO_TERM_COLOR: never
       CUA_TELEMETRY: "0"
       DO_NOT_TRACK: "1"
     steps:
-      - name: Set test scratch paths
-        run: |
-          {
-            printf 'CARGO_TARGET_DIR=%s/flip-cua-target\n' "$RUNNER_TEMP"
-            printf 'TMPDIR=%s\n' "$RUNNER_TEMP"
-          } >> "$GITHUB_ENV"
-      - name: Install Linux build dependencies
+      - name: Install the fork's Linux test dependencies
         env:
           DEBIAN_FRONTEND: noninteractive
         run: |
@@ -76,51 +40,85 @@ jobs:
             xauth xvfb
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
         with:
-          fetch-depth: 2
+          ref: 9153bedc85c09c3ef4a2fd2adab6fb0540fa5259
+          path: pair-main
           persist-credentials: false
-      - name: Select the product test suites
-        id: scope
-        env:
-          BASE_SHA: ${{ github.event.pull_request.base.sha }}
-        run: |
-          full=true
-          if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then
-            changed=$(git -c safe.directory="$GITHUB_WORKSPACE" diff --name-only "$BASE_SHA" HEAD -- \
-              libs/cua libs/cua-driver/rust .cargo rust-toolchain.toml)
-            if [[ -z "$changed" ]]; then full=false; fi
-          fi
-          echo "full=$full" >> "$GITHUB_OUTPUT"
-      - name: Check the fork's test runner policy
-        run: |
-          python3 .github/scripts/check_flip_actions.py static
-          python3 -m unittest discover -s .github/scripts/tests -p test_check_flip_actions.py
-      - name: Check release asset assembly
-        run: |
-          python3 -m unittest discover -s libs/cua-spacesd/packaging/release -p 'test_assemble.py'
-          bash -n libs/cua-spacesd/packaging/release/build-hcs-guest.sh
-          bash -n libs/cua-spacesd/packaging/release/publish.sh
-          scratch="$(mktemp -d "$RUNNER_TEMP/flip-runsc-pytest.XXXXXX")"
-          trap 'rm -rf -- "$scratch"' EXIT
-          python3 -m pytest -q --basetemp "$scratch/pytest" libs/flip-runsc/tests
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          ref: 8745425495351bf656bd31ce7a83de397055bc34
+          path: pair-head
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@4716b85f2fac3e324e64fa2810f6b5c3905760a5 # 1.97.1
-      - uses: ./.github/actions/setup-protoc
-      - name: Test driver process and timing fixtures
-        if: steps.scope.outputs.full == 'true'
-        env:
-          RUST_TEST_THREADS: "1"
-        working-directory: libs/cua-driver/rust
-        run: cargo test --locked --no-fail-fast -p cua-driver -p cua-driver-core
-      - name: Test the Linux platform and cursor crates
-        if: steps.scope.outputs.full == 'true'
-        working-directory: libs/cua-driver/rust
-        run: cargo test --locked --no-fail-fast -p platform-linux -p cursor-overlay -p cursor-theme-cli
-      - name: Test the sandbox, VMM and Spaces crates
-        if: steps.scope.outputs.full == 'true'
-        working-directory: libs/cua
-        run: cargo test --locked --no-fail-fast -p cua-sandbox-core -p cua-vmm -p cua-spaces
-      - name: Test the guest daemon
-        working-directory: libs/cua-spacesd
-        run: cargo test --locked --no-fail-fast -p cua-spacesd -p cua-spacesd-server -p cua-spacesd-session
+      - uses: ./pair-main/.github/actions/setup-protoc
+      - name: Build the two integration-test binaries at both exact revisions
+        run: |
+          set -euo pipefail
+          test "$(git -C pair-main rev-parse HEAD)" = 9153bedc85c09c3ef4a2fd2adab6fb0540fa5259
+          test "$(git -C pair-head rev-parse HEAD)" = 8745425495351bf656bd31ce7a83de397055bc34
+          rustc --version
+          uname -m
+          ulimit -n
+          for side in main head; do
+            (
+              cd "pair-$side/libs/cua"
+              export TMPDIR="$RUNNER_TEMP"
+              export CARGO_TARGET_DIR="$RUNNER_TEMP/paired-target-$side"
+              cargo test --locked -p cua-sandbox-core -p cua-vmm -p cua-spaces \
+                --test relay_publish --test scale --no-run
+            )
+          done
+      - name: Repeat both exact cases and compare both full integration suites
+        run: |
+          set -euo pipefail
+          relay_case=a_burst_of_200_creates_is_as_fast_and_cheap_for_the_relay
+          scale_case=scale_recovery_and_backoff
+          results="$RUNNER_TEMP/paired-results.tsv"
+          printf 'revision\tmode\ttrial\tsuite\tcase\texit\n' > "$results"
+          run_case() (
+            side=$1 trial=$2 suite=$3 name=$4
+            cd "$GITHUB_WORKSPACE/pair-$side/libs/cua"
+            export CARGO_TARGET_DIR="$RUNNER_TEMP/paired-target-$side"
+            export TMPDIR
+            TMPDIR=$(mktemp -d "$RUNNER_TEMP/pair.XXXXXX")
+            trap 'rm -rf -- "$TMPDIR"' EXIT
+            args=()
+            mode=suite
+            if [[ -n "$name" ]]; then
+              args=("$name" -- --exact --nocapture)
+              mode=exact
+            fi
+            printf '\n== %s %s %s %s ==\n' "$side" "$mode" "$trial" "$suite"
+            if timeout 300 cargo test --locked -p cua-sandbox-core -p cua-vmm -p cua-spaces \
+                --test "$suite" "${args[@]}" 2>&1 | tee "$TMPDIR/result.log"; then
+              rc=0
+            else
+              rc=$?
+            fi
+            if [[ "$mode" == exact ]] && ! grep -Fqx 'running 1 test' "$TMPDIR/result.log"; then
+              printf 'Expected one exact test in %s at %s\n' "$suite" "$side" >&2
+              rc=125
+            fi
+            printf '%s\t%s\t%s\t%s\t%s\t%s\n' "$side" "$mode" "$trial" "$suite" \
+              "${name:-all}" "$rc" >> "$results"
+          )
+          trial=0
+          for side in main head head main main head; do
+            trial=$((trial + 1))
+            run_case "$side" "$trial" relay_publish "$relay_case"
+            run_case "$side" "$trial" scale "$scale_case"
+          done
+          for side in head main; do
+            run_case "$side" 1 relay_publish ''
+            run_case "$side" 1 scale ''
+          done
+          cat "$results"
+          {
+            printf '### Matched test results\n\n'
+            printf '%s\n' '```text'
+            cat "$results"
+            printf '%s\n' '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+          awk -F '\t' 'NR > 1 && $6 != 0 {failed = 1} END {exit failed}' "$results"
       - name: Give the work folder back to the runner's user
         if: always()
-        run: chown -hR "$(stat -c %u:%g "$RUNNER_WORKSPACE")" "$GITHUB_WORKSPACE" "$RUNNER_TEMP"
+        run: chown -hR "$(stat -c %u:%g "$GITHUB_WORKSPACE")" "$GITHUB_WORKSPACE" "$RUNNER_TEMP"
