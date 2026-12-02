@@ -223,7 +223,12 @@ mod tests {
         let name = add(home.path(), OWNER, "main", Some("stopped"));
         let other = add(home.path(), OTHER_OWNER, "main", Some("stopped"));
         StateStore::new(home.path().join("sandboxes"))
-            .update(&name, [("name".into(), serde_json::json!(other))].into())
+            .update(
+                &name,
+                [("name".into(), serde_json::json!(other))]
+                    .into_iter()
+                    .collect(),
+            )
             .unwrap();
         let before = read_tree(home.path());
 
