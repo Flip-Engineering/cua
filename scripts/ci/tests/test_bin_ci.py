@@ -10,6 +10,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 REPO = Path(__file__).resolve().parents[3]
 
@@ -53,6 +54,22 @@ def ids(files, **kw):
 
 
 class Routing(unittest.TestCase):
+    def test_image_doctor_selects_the_publisher_ledger_for_flip_origins(self):
+        changes = ci.Changes("HEAD", "HEAD", ["README.md"])
+        publisher = "https://github.com/trycua/cua.git"
+        origins = [
+            ("https://github.com/Flip-Engineering/cua.git", publisher),
+            ("git@github.com:flip-engineering/cua.git", publisher),
+            ("https://github.com/trycua/cua.git", "origin"),
+            ("git@github.com:other/cua.git", "origin"),
+            ("/local/cua", "origin"),
+        ]
+        for url, ledger in origins:
+            with self.subTest(url=url), patch.object(ci, "git", return_value=url):
+                checks = ci.static_checks(changes, FakeContext())
+                check = next(check for check in checks if check.id == "docs-image-refs")
+                self.assertIn(f"git fetch -q {ledger} image-doctor-ledger", check.cmd)
+
     def test_workflow_change_runs_actionlint_and_sync(self):
         got = ids([".github/workflows/ci-gate.yml"])
         self.assertIn("actionlint", got)
