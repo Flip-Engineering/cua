@@ -860,8 +860,16 @@ impl Mesh {
         let stop2 = stop.clone();
         let inflight = Arc::new(tokio::sync::Semaphore::new(MAX_FORWARD_CONNECTIONS));
         let tcp_task = tokio::spawn(async move {
+            let mut connections = tokio::task::JoinSet::new();
+            let cancelled = stop2.cancelled();
+            tokio::pin!(cancelled);
             loop {
-                let conn = match tcp.accept().await {
+                while connections.try_join_next().is_some() {}
+                let accepted = tokio::select! {
+                    () = &mut cancelled => break,
+                    accepted = tcp.accept() => accepted,
+                };
+                let conn = match accepted {
                     Ok((conn, _)) => conn,
                     Err(e) => {
                         // Out of descriptors (EMFILE) fails every accept at
@@ -881,37 +889,31 @@ impl Mesh {
                 let me = me.clone();
                 let service = service.clone();
                 let session = session2.clone();
-                let stop = stop2.clone();
-                tokio::spawn(async move {
+                connections.spawn(async move {
                     let _permit = permit;
-                    let serve = async {
-                        // The client hanging up while the stream is still
-                        // being dialled ends the connection now, not when
-                        // the dial gives up (up to the connect timeout).
-                        let opened = tokio::select! {
-                            r = me.open_stream(&peer, &service, session) => r,
-                            () = client_hung_up(&conn) => return,
-                        };
-                        match opened {
-                            Ok(stream) => quic::splice(conn, stream).await,
-                            // The process or the node is going away (a short
-                            // `cua` run exiting): nothing to warn about.
-                            Err(e) if stopping(&e, me.inner.shutdown.is_cancelled()) => {
-                                tracing::debug!(error = %e, "mesh forward while stopping")
-                            }
-                            Err(e) => tracing::warn!(error = %e, "mesh forward"),
-                        }
+                    // The client hanging up while the stream is still
+                    // being dialled ends the connection now, not when
+                    // the dial gives up (up to the connect timeout).
+                    let opened = tokio::select! {
+                        r = me.open_stream(&peer, &service, session) => r,
+                        () = client_hung_up(&conn) => return,
                     };
-                    tokio::select! {
-                        () = serve => {}
-                        () = stop.cancelled() => {}
+                    match opened {
+                        Ok(stream) => quic::splice(conn, stream).await,
+                        // The process or the node is going away (a short
+                        // `cua` run exiting): nothing to warn about.
+                        Err(e) if stopping(&e, me.inner.shutdown.is_cancelled()) => {
+                            tracing::debug!(error = %e, "mesh forward while stopping")
+                        }
+                        Err(e) => tracing::warn!(error = %e, "mesh forward"),
                     }
                 });
             }
+            connections.shutdown().await;
         });
         let udp_task = udp.map(|udp| {
             let me = self.clone();
-            tokio::spawn(udp_client_forward(me, Arc::new(udp), peer))
+            tokio::spawn(udp_client_forward(me, Arc::new(udp), peer, stop.clone()))
         });
         Ok(Forward {
             local,
@@ -1092,16 +1094,9 @@ pub struct Forward {
 }
 
 impl Forward {
-    fn cancel(&self) {
-        self.stop.cancel();
-        for task in &self.tasks {
-            task.abort();
-        }
-    }
-
-    /// Stop accepting connections and wait until the local sockets are released.
+    /// Stop the listeners and wait for the connections and UDP readers that use their sockets.
     pub(crate) async fn close(mut self) {
-        self.cancel();
+        self.stop.cancel();
         for task in self.tasks.drain(..) {
             let _ = task.await;
         }
@@ -1110,7 +1105,10 @@ impl Forward {
 
 impl Drop for Forward {
     fn drop(&mut self) {
-        self.cancel();
+        self.stop.cancel();
+        for task in &self.tasks {
+            task.abort();
+        }
     }
 }
 
@@ -1409,16 +1407,27 @@ async fn discovery_loop(inner: std::sync::Weak<Inner>) {
 /// UDP flows of a client forward: local source to its mesh socket.
 type Flows = HashMap<SocketAddr, (Arc<VSocket>, tokio::time::Instant)>;
 
-async fn udp_client_forward(mesh: Mesh, local: Arc<UdpSocket>, peer: PublicKey) {
+async fn udp_client_forward(
+    mesh: Mesh,
+    local: Arc<UdpSocket>,
+    peer: PublicKey,
+    stop: coord::tokio_util_cancel::Token,
+) {
     // One mesh socket per local source, so replies find their way back.
     let flows: Arc<Mutex<Flows>> = Arc::default();
     // The per-flow readers hold the local socket: they end with this task
     // (the forward being dropped), not 180 s later.
     let mut readers = tokio::task::JoinSet::new();
     let mut buf = vec![0u8; 65_535];
+    let cancelled = stop.cancelled();
+    tokio::pin!(cancelled);
     loop {
         while readers.try_join_next().is_some() {}
-        let Ok((n, src)) = local.recv_from(&mut buf).await else {
+        let received = tokio::select! {
+            () = &mut cancelled => break,
+            received = local.recv_from(&mut buf) => received,
+        };
+        let Ok((n, src)) = received else {
             tokio::time::sleep(Duration::from_millis(100)).await;
             continue;
         };
@@ -1470,6 +1479,7 @@ async fn udp_client_forward(mesh: Mesh, local: Arc<UdpSocket>, peer: PublicKey) 
         };
         let _ = sock.send_to(&buf[..n], dst);
     }
+    readers.shutdown().await;
 }
 
 /// One peer flow of a [`Mesh::serve_udp`] service.
