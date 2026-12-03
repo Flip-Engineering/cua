@@ -9,6 +9,7 @@
 //! machine Space only on a dedicated host.
 
 use crate::Spaces;
+use crate::host_jobs::SpacesExecutor;
 use crate::host_spaces::{HostCaller, HostSpacesServer};
 use async_trait::async_trait;
 use cua_host::service::FakeServiceManager;
@@ -148,11 +149,7 @@ async fn fixture() -> Fixture {
         )
         .build();
     let server = HostSpacesServer::new(spaces.clone());
-    let offers = cua_cluster::node::Offers {
-        kinds: vec!["container".into()],
-        runtimes: vec!["runc".into()],
-    };
-    let executor = crate::host_jobs::SpacesExecutor::with_offers(spaces.clone(), offers);
+    let executor = fake_executor(spaces.clone());
     server
         .jobs_with(std::future::ready(executor))
         .await
@@ -165,6 +162,14 @@ async fn fixture() -> Fixture {
         _env: env,
         rt,
     }
+}
+
+fn fake_executor(spaces: Spaces) -> SpacesExecutor {
+    let offers = cua_cluster::node::Offers {
+        kinds: vec!["container".into()],
+        runtimes: vec!["runc".into()],
+    };
+    SpacesExecutor::with_offers(spaces, offers)
 }
 
 fn spec(id: &str, argv: &[&str]) -> pb::HostJobSpec {
@@ -236,13 +241,10 @@ async fn a_job_runs_once_in_a_fresh_space_that_is_deleted() {
     // The member's directories were mounted: its work directory (bundle,
     // control files), its run's data, the caches and uv (read-only).
     let started = f.rt.started.lock().unwrap().clone();
+    let run_data = cua_cluster::jobdir::JobDirs::new(&f.home).run_data_dir("train");
     let first = started
         .iter()
-        .find(|s| {
-            s.mounts
-                .get(1)
-                .is_some_and(|m| m.host.display().to_string().contains("/job-data/train-"))
-        })
+        .find(|s| s.mounts.get(1).is_some_and(|m| m.host == run_data))
         .expect("c1-1's Space had its run's data directory mounted");
     let mounts: Vec<(&str, bool)> = first
         .mounts
@@ -340,7 +342,6 @@ async fn a_job_whose_space_is_killed_ends_at_once_with_the_reason() {
 /// when the delete failed, and leaves every other Space alone.
 #[tokio::test]
 async fn a_job_space_nothing_runs_in_is_removed_by_the_sweep() {
-    use crate::host_jobs::SpacesExecutor;
     let f = fixture().await;
     seed_uv(&f.home);
     let jobs = f.server.jobs_for(&HostCaller::local()).await.unwrap();
@@ -369,7 +370,7 @@ async fn a_job_space_nothing_runs_in_is_removed_by_the_sweep() {
     // The runner that runs it (this process) never sweeps its own: nothing
     // to do for a sweep through the executor the server opened. A new
     // executor stands for the daemon after a restart: it knows of no job.
-    let after_restart = SpacesExecutor::local(f.spaces.clone()).await;
+    let after_restart = fake_executor(f.spaces.clone());
     // The first delete fails (the runtime does not answer yet): the Space is
     // still there and counted as not removed.
     *f.rt.fail_deletes.lock().unwrap() = 2;
