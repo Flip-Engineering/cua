@@ -138,6 +138,10 @@ impl SpacesExecutor {
         let offers = tokio::task::spawn_blocking(detect_offers)
             .await
             .unwrap_or_default();
+        Self::with_offers(spaces, offers)
+    }
+
+    pub(crate) fn with_offers(spaces: Spaces, offers: Offers) -> Self {
         let me = Self {
             dirs: JobDirs::new(spaces.home_dir()),
             spaces,

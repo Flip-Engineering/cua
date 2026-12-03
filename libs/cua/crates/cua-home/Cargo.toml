@@ -10,7 +10,11 @@ authors.workspace = true
 license.workspace = true
 repository.workspace = true
 
+[features]
+test-support = ["dep:tempfile"]
+
 [target.'cfg(unix)'.dependencies]
+tempfile = { workspace = true, optional = true }
 libc = "0.2"
 
 [target.'cfg(windows)'.dependencies]

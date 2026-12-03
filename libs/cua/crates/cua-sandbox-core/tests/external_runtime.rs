@@ -5,6 +5,8 @@
 //! directory and an explicit [`Registry`] (no `PATH`, no `CUA_HOME`).
 #![cfg(unix)]
 
+use cua_home::test_support::write_executable;
+
 use async_trait::async_trait;
 use cua_sandbox_core::external::{ExternalRuntime, Registry, WithExternal};
 use cua_sandbox_core::placement::{Kind, Runtime, local_capabilities_with};
@@ -50,8 +52,7 @@ impl Fixture {
         let state = dir.join(format!("state-{file_name}"));
         std::fs::create_dir_all(&state).unwrap();
         let exe = dir.join(format!("cua-runtime-{file_name}"));
-        std::fs::write(&exe, FIXTURE.replace("STATE", &state.display().to_string())).unwrap();
-        std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+        write_executable(&exe, FIXTURE.replace("STATE", &state.display().to_string()));
         let f = Fixture { state };
         f.answer("info", manifest);
         f
