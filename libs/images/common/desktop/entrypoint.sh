@@ -47,13 +47,19 @@ done
 # supervisord starts its programs only after its first one-second poll comes
 # back empty, so every boot waited a second for nothing. One connection to
 # its control socket ends that first poll as soon as the socket exists.
-(
-    for _ in $(seq 1 100); do
-        [ -S /run/supervisor.sock ] && break
-        sleep 0.01
-    done
-    python3 -c 'import socket; s = socket.socket(socket.AF_UNIX); s.connect("/run/supervisor.sock"); s.close()' \
-        2>/dev/null || true
-) &
+python3 - <<'PYTHON' &
+import socket
+import time
+
+for _ in range(100):
+    for path in ("/dev/cua-supervisor.sock", "/run/supervisor.sock"):
+        try:
+            with socket.socket(socket.AF_UNIX) as control:
+                control.connect(path)
+            raise SystemExit
+        except OSError:
+            continue
+    time.sleep(0.01)
+PYTHON
 
 exec /usr/bin/supervisord -n -c /etc/supervisor/supervisord.conf
