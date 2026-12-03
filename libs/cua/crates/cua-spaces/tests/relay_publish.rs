@@ -105,7 +105,7 @@ impl AccountTokens for Account {
 static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 struct World {
-    _serial: tokio::sync::MutexGuard<'static, ()>,
+    _serial: Arc<tokio::sync::MutexGuard<'static, ()>>,
     relay: FakeRelay,
     rt: Arc<Runtime>,
     state: tempfile::TempDir,
@@ -124,7 +124,10 @@ impl Drop for World {
 
 impl World {
     async fn new() -> World {
-        let serial = SERIAL.lock().await;
+        World::under(Arc::new(SERIAL.lock().await)).await
+    }
+
+    async fn under(serial: Arc<tokio::sync::MutexGuard<'static, ()>>) -> World {
         let relay = FakeRelay::start().await;
         relay.add_account("ada-token", "ada", Some("ada@example.com"));
         relay.add_account("eve-token", "eve", Some("eve@example.com"));
@@ -717,57 +720,112 @@ fn open_fds() -> usize {
     std::fs::read_dir("/dev/fd").map(|d| d.count()).unwrap_or(0)
 }
 
+/// During a fresh local create burst the settling pass needs no full registry
+/// listing. A space that already waited the full busy limit must still publish.
+#[tokio::test]
+async fn new_creates_wait_without_listing_but_an_older_space_still_publishes() {
+    let w = World::new().await;
+    let _driver = w.shared_driver().await;
+    w.burst(2, "new").await;
+    // Settle the fixture clock explicitly, even on a slow filesystem.
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    for name in ["local:new-0", "local:new-1"] {
+        w.spaces
+            .registry()
+            .update_meta(name, |m| m.created_at_unix = now)
+            .unwrap();
+    }
+    let reads = w.spaces.registry().spaces_reads();
+    let r = w.spaces.publish_to_relay().await.unwrap();
+    assert!(r.more && r.published.is_empty());
+    assert_eq!(w.spaces.registry().spaces_reads(), reads);
+    assert_eq!(w.relay.register_calls(), 0);
+
+    w.age("local:new-0");
+    let r = w.spaces.publish_to_relay().await.unwrap();
+    assert_eq!(r.published, ["local:new-0"]);
+    assert_eq!(w.relay.register_calls(), 1);
+}
+
 /// A burst of 200 creates is not slowed by listing Spaces, and costs the
 /// relay a registration each plus a few reads in all, never more than four
 /// calls at once; once everything is listed, idle passes cost nothing.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_burst_of_200_creates_is_as_fast_and_cheap_for_the_relay() {
-    const N: usize = 200;
-    // Without any listing.
-    let without = {
-        let quiet = World::new().await;
-        let _d = quiet.shared_driver().await;
-        quiet.burst(N, "q").await
-    };
+    // Quiet samples bracket both independently measured publishing bursts.
+    // Keep the same filesystem and the serial fixture for the whole comparison.
+    let serial = Arc::new(SERIAL.lock().await);
+    let quiet_first = measured_burst(&serial, false).await;
+    let publishing_first = measured_burst(&serial, true).await;
+    let publishing_second = measured_burst(&serial, true).await;
+    let quiet_last = measured_burst(&serial, false).await;
+    let without = (quiet_first + quiet_last) / 2.0;
+    eprintln!(
+        "200 creates: quiet {quiet_first:.2}/{quiet_last:.2} s; publishing {publishing_first:.2}/{publishing_second:.2} s"
+    );
+    for with in [publishing_first, publishing_second] {
+        assert!(
+            with <= without * 1.25 + 0.5,
+            "creating was slowed: {without:.2} s without, {with:.2} s with"
+        );
+    }
+}
 
-    // With the pass running the way the daemon runs it, on a relay that
-    // takes 20 ms per call.
-    let w = World::new().await;
-    let _d2 = w.shared_driver().await;
+async fn measured_burst(
+    serial: &Arc<tokio::sync::MutexGuard<'static, ()>>,
+    publishing: bool,
+) -> f64 {
+    const N: usize = 200;
+    let w = World::under(serial.clone()).await;
+    let _driver = w.shared_driver().await;
+    if !publishing {
+        return w.burst(N, "q").await;
+    }
+
+    // The daemon checks every 300 ms on a relay that takes 20 ms per call.
     w.relay.set_latency_ms(20);
     w.relay.reset_load();
     let running = Arc::new(AtomicBool::new(true));
-    let passes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let looped = {
-        let (spaces, running, passes) = (w.spaces.clone(), running.clone(), passes.clone());
+        let (spaces, running) = (w.spaces.clone(), running.clone());
         tokio::spawn(async move {
+            let mut passes = 0;
+            let mut working = Duration::ZERO;
             while running.load(Ordering::SeqCst) {
-                let _ = spaces.publish_to_relay().await;
-                passes.fetch_add(1, Ordering::SeqCst);
+                let start = std::time::Instant::now();
+                spaces.publish_to_relay().await.unwrap();
+                working += start.elapsed();
+                passes += 1;
                 tokio::time::sleep(Duration::from_millis(300)).await;
             }
+            (passes, working)
         })
     };
     let with = w.burst(N, "b").await;
     running.store(false, Ordering::SeqCst);
-    looped.await.unwrap();
-    eprintln!("200 creates: {without:.2} s without listing, {with:.2} s with it");
-    assert!(
-        with <= without * 1.25 + 0.5,
-        "creating was slowed: {without:.2} s without, {with:.2} s with"
+    let (background_passes, working) = looped.await.unwrap();
+    eprintln!(
+        "200 creates: publisher ran {background_passes} passes in {working:?} during {with:.2} s"
     );
 
     // Five seconds later every Space is old enough; the passes finish the job.
     w.age_all();
-    let mut n_passes = passes.load(Ordering::SeqCst);
+    let mut drain_passes = 0;
     loop {
         let r = w.spaces.publish_to_relay().await.unwrap();
-        n_passes += 1;
+        drain_passes += 1;
         if r.published.is_empty() && !r.more {
             break;
         }
-        assert!(n_passes < 60, "never finished");
+        assert!(
+            drain_passes < 60,
+            "settled Spaces never finished publishing"
+        );
     }
+    let n_passes = background_passes + drain_passes;
     let requests = w.relay.requests();
     let peak = w.relay.peak_in_flight();
     eprintln!("200 Spaces: {requests} relay requests in {n_passes} passes, peak {peak} in flight");
@@ -785,6 +843,7 @@ async fn a_burst_of_200_creates_is_as_fast_and_cheap_for_the_relay() {
         w.spaces.publish_to_relay().await.unwrap();
     }
     assert_eq!(w.relay.requests(), 0, "an idle pass called the relay");
+    with
 }
 
 /// A Space made and deleted before it settles never reaches the relay.

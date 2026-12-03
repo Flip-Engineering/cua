@@ -498,12 +498,35 @@ impl Spaces {
             return Ok(report);
         }
 
-        let infos = self.list()?;
         let meta = self.inner.registry.all_meta();
-        let provided = self.provided_here();
         let now_unix = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |d| d.as_secs());
+        let busy = meta.iter().any(|(id, m)| {
+            id.starts_with("local:")
+                && m.created_at_unix != 0
+                && now_unix.saturating_sub(m.created_at_unix) < BUSY.as_secs()
+        });
+        let waited = |id: &str, born: u64| {
+            !all.contains_key(id)
+                && born != 0
+                && now_unix.saturating_sub(born) >= BUSY_LIMIT.as_secs()
+        };
+        // During a create burst, reading power, stop reasons and other state for
+        // every Space competes with the creates themselves. If nothing needs to
+        // be removed and no local Space can have waited long enough to register,
+        // let the next pass check eligibility after the burst settles.
+        if busy
+            && auto.is_empty()
+            && !meta
+                .iter()
+                .any(|(id, m)| id.starts_with("local:") && waited(id, m.created_at_unix))
+        {
+            report.more = true;
+            return Ok(report);
+        }
+        let infos = self.list()?;
+        let provided = self.provided_here();
         let mut young = false;
         let want: Vec<&crate::SpaceInfo> = infos
             .iter()
@@ -519,23 +542,11 @@ impl Spaces {
 
         // Spaces are being made right now: listing them waits for a gap (but
         // not for more than a minute).
-        let newest = meta
-            .iter()
-            .filter(|(id, _)| id.starts_with("local:"))
-            .map(|(_, m)| m.created_at_unix)
-            .max()
-            .unwrap_or(0);
         let waited_long = want.iter().any(|i| {
-            let born = meta.get(&i.id).map_or(0, |m| m.created_at_unix);
-            !all.contains_key(&i.id)
-                && born != 0
-                && now_unix.saturating_sub(born) >= BUSY_LIMIT.as_secs()
+            meta.get(&i.id)
+                .is_some_and(|m| waited(&i.id, m.created_at_unix))
         });
-        if newest != 0
-            && now_unix.saturating_sub(newest) < BUSY.as_secs()
-            && !waited_long
-            && !wanted.is_empty()
-        {
+        if busy && !waited_long && !wanted.is_empty() {
             report.more = true;
             return Ok(report);
         }
