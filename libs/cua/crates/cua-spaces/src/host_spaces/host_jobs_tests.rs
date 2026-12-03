@@ -1,13 +1,16 @@
 //! Cluster jobs on a host, hermetic: the host's `HostSpacesServer` runs
 //! each job in a fresh Space of a local runtime whose instances are a mock
 //! spacesd, through the real job runner ([`cua_cluster::NodeJobs`]) and
-//! executor ([`cua_spaces::host_jobs::SpacesExecutor`]). A job's Space is
+//! executor ([`crate::host_jobs::SpacesExecutor`]). A job's Space is
 //! created with the member's directories mounted, its command runs (its
 //! output streams into the host's log, its result file comes back from the
 //! mounted work directory) and the Space is deleted; a host that does not
 //! provide Spaces runs no jobs; the removed native kind is refused, and a
 //! machine Space only on a dedicated host.
 
+use crate::Spaces;
+use crate::host_jobs::SpacesExecutor;
+use crate::host_spaces::{HostCaller, HostSpacesServer};
 use async_trait::async_trait;
 use cua_host::service::FakeServiceManager;
 use cua_host::{Host, HostProfile, HostSettingsChange, SetupOptions};
@@ -16,8 +19,6 @@ use cua_sandbox_core::{
     InstanceStatus, LocalEndpoints, LocalInstance, LocalRuntime, LocalStartSpec, LocalSummary,
     RuntimeError,
 };
-use cua_spaces::Spaces;
-use cua_spaces::host_spaces::{HostCaller, HostSpacesServer};
 use cua_spacesd_client::testing::{MockAuth, MockServer};
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
@@ -147,14 +148,28 @@ async fn fixture() -> Fixture {
                 .build(),
         )
         .build();
+    let server = HostSpacesServer::new(spaces.clone());
+    let executor = fake_executor(spaces.clone());
+    server
+        .jobs_with(std::future::ready(executor))
+        .await
+        .unwrap();
     Fixture {
-        server: HostSpacesServer::new(spaces.clone()),
+        server,
         spaces,
         _dir: dir,
         home,
         _env: env,
         rt,
     }
+}
+
+fn fake_executor(spaces: Spaces) -> SpacesExecutor {
+    let offers = cua_cluster::node::Offers {
+        kinds: vec!["container".into()],
+        runtimes: vec!["runc".into()],
+    };
+    SpacesExecutor::with_offers(spaces, offers)
 }
 
 fn spec(id: &str, argv: &[&str]) -> pb::HostJobSpec {
@@ -171,7 +186,7 @@ fn spec(id: &str, argv: &[&str]) -> pb::HostJobSpec {
     }
 }
 
-async fn ended(jobs: &cua_spaces::host_jobs::NodeJobs, id: &str) -> pb::HostJob {
+async fn ended(jobs: &crate::host_jobs::NodeJobs, id: &str) -> pb::HostJob {
     for _ in 0..400 {
         if let Some(r) = jobs.get(id)
             && r.state().is_terminal()
@@ -226,13 +241,10 @@ async fn a_job_runs_once_in_a_fresh_space_that_is_deleted() {
     // The member's directories were mounted: its work directory (bundle,
     // control files), its run's data, the caches and uv (read-only).
     let started = f.rt.started.lock().unwrap().clone();
+    let run_data = cua_cluster::jobdir::JobDirs::new(&f.home).run_data_dir("train");
     let first = started
         .iter()
-        .find(|s| {
-            s.mounts
-                .get(1)
-                .is_some_and(|m| m.host.display().to_string().contains("/job-data/train-"))
-        })
+        .find(|s| s.mounts.get(1).is_some_and(|m| m.host == run_data))
         .expect("c1-1's Space had its run's data directory mounted");
     let mounts: Vec<(&str, bool)> = first
         .mounts
@@ -330,7 +342,6 @@ async fn a_job_whose_space_is_killed_ends_at_once_with_the_reason() {
 /// when the delete failed, and leaves every other Space alone.
 #[tokio::test]
 async fn a_job_space_nothing_runs_in_is_removed_by_the_sweep() {
-    use cua_spaces::host_jobs::SpacesExecutor;
     let f = fixture().await;
     seed_uv(&f.home);
     let jobs = f.server.jobs_for(&HostCaller::local()).await.unwrap();
@@ -359,7 +370,7 @@ async fn a_job_space_nothing_runs_in_is_removed_by_the_sweep() {
     // The runner that runs it (this process) never sweeps its own: nothing
     // to do for a sweep through the executor the server opened. A new
     // executor stands for the daemon after a restart: it knows of no job.
-    let after_restart = SpacesExecutor::local(f.spaces.clone()).await;
+    let after_restart = fake_executor(f.spaces.clone());
     // The first delete fails (the runtime does not answer yet): the Space is
     // still there and counted as not removed.
     *f.rt.fail_deletes.lock().unwrap() = 2;

@@ -778,6 +778,32 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn shedding_drops_forwards_and_marks_their_spaces_to_reconnect() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        // Observe the specific session at the peer: an OS-assigned loopback
+        // port can legitimately belong to another listener after shedding it.
+        async fn open_session(
+            machine: &cua_mesh::Mesh,
+            route: &cua_mesh::dialer::Route,
+        ) -> (tokio::net::TcpStream, cua_mesh::IncomingStream) {
+            tokio::time::timeout(Duration::from_secs(10), async {
+                let mut client = tokio::net::TcpStream::connect(route.local).await.unwrap();
+                client.write_all(b"x").await.unwrap();
+                let mut remote = machine.accept().await.expect("machine received the stream");
+                assert_eq!(remote.header.session, route.session);
+                assert_eq!(remote.header.service, cua_mesh::dialer::SPACESD_SERVICE);
+                let mut byte = [0];
+                remote.stream.read_exact(&mut byte).await.unwrap();
+                assert_eq!(&byte, b"x");
+                remote.stream.write_all(b"y").await.unwrap();
+                client.read_exact(&mut byte).await.unwrap();
+                assert_eq!(&byte, b"y");
+                (client, remote)
+            })
+            .await
+            .expect("the peer answered on this session")
+        }
+
         let coord = cua_mesh::testing::FakeCoordinator::start(cua_mesh::Mode::Account).await;
         let dir = tempfile::tempdir().unwrap();
         let mut cfg = cua_mesh::MeshConfig::new(
@@ -789,15 +815,17 @@ mod tests {
         cfg.stun = vec![coord.stun.to_string()];
         let machine = cua_mesh::Mesh::start(cfg).await.unwrap();
         machine.wait_ready(Duration::from_secs(10)).await.unwrap();
+        let mut client = cua_mesh::MeshConfig::new(
+            coord.url.clone(),
+            cua_mesh::NodeKind::Client,
+            None,
+            cua_mesh::static_auth(Vec::new()),
+        );
+        client.stun = vec![coord.stun.to_string()];
         let dialer = Arc::new(
-            Dialer::start(
-                &coord.url,
-                cua_mesh::static_auth(Vec::new()),
-                None,
-                Duration::from_secs(10),
-            )
-            .await
-            .unwrap(),
+            Dialer::start_with_config(client, Duration::from_secs(10))
+                .await
+                .unwrap(),
         );
         let route = dialer
             .route("m1", None, Duration::from_secs(10))
@@ -819,17 +847,27 @@ mod tests {
             .unwrap()
             .insert("relay:m1".into(), (key, false, 0));
 
+        let (mut original, _original_peer) = open_session(&machine, &route).await;
         let (n, spaces) = clients.shed_forwards().await;
         assert_eq!((n, spaces), (1, vec!["relay:m1".to_owned()]));
-        // The forward's port is closed; the Space is no longer routed.
-        assert!(tokio::net::TcpStream::connect(route.local).await.is_err());
+        // The peer still holds its side. Shedding the forward ends this exact
+        // established client connection.
+        let mut byte = [0];
+        let closed = tokio::time::timeout(Duration::from_secs(10), original.read(&mut byte))
+            .await
+            .expect("the original forwarded connection ended");
+        assert!(
+            matches!(closed, Ok(0))
+                || closed.is_err_and(|e| e.kind() == std::io::ErrorKind::ConnectionReset)
+        );
         assert!(clients.routed.lock().unwrap().is_empty());
         // The next route opens a fresh forward.
         let again = dialer
             .route("m1", None, Duration::from_secs(10))
             .await
             .unwrap();
-        assert!(tokio::net::TcpStream::connect(again.local).await.is_ok());
+        assert_ne!(again.session, route.session);
+        let _replacement = open_session(&machine, &again).await;
         machine.shutdown();
     }
 

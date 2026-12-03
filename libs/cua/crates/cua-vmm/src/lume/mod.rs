@@ -3342,6 +3342,9 @@ impl Runtime for LumeRuntime {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
+    use cua_home::test_support::write_executable;
+
     #[test]
     fn a_base_pull_checks_the_disk_for_the_images_real_size() {
         let gib = 1u64 << 30;
@@ -3454,10 +3457,9 @@ mod tests {
     /// `LUME_HOME` for VMs; named `lume-local` it follows it (#5804).
     #[cfg(unix)]
     fn fake_lume_named(name: &str, dir: &std::path::Path, stable_dir: &std::path::Path) -> PathBuf {
-        use std::os::unix::fs::PermissionsExt;
         let follows_lume_home = name == CuaChannel::Local.lume_bin_name();
         let bin = dir.join(name);
-        std::fs::write(
+        write_executable(
             &bin,
             format!(
                 "#!/bin/sh\n\
@@ -3486,9 +3488,7 @@ mod tests {
                     ""
                 }
             ),
-        )
-        .unwrap();
-        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        );
         bin
     }
 
@@ -3696,16 +3696,13 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn cli_status_runs_lume_get() {
-        use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
         let bin = dir.path().join("lume");
-        std::fs::write(
+        write_executable(
             &bin,
             "#!/bin/sh\n[ \"$1 $2 $3 $4\" = 'get cua-box --format json' ] || exit 2\n\
              echo '[{\"name\":\"cua-box\",\"status\":\"stopped\"}]'\n",
-        )
-        .unwrap();
-        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        );
         assert_eq!(
             cli_status(&LumeCmd::plain(&bin), "cua-box").await.unwrap(),
             Status::Stopped
@@ -4529,20 +4526,17 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn cli_pull_passes_credentials_in_the_environment_only() {
-        use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
         let out = dir.path().join("out");
         let bin = dir.path().join("lume");
-        std::fs::write(
+        write_executable(
             &bin,
             format!(
                 "#!/bin/sh\nprintf '%s\\n' \"$*\" \"$GITHUB_USERNAME\" \"$GITHUB_TOKEN\" > {}\n\
                  [ \"$2\" = fail:1 ] && {{ echo \"denied for $GITHUB_TOKEN\" >&2; exit 3; }}\nexit 0\n",
                 out.display()
             ),
-        )
-        .unwrap();
-        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        );
         let creds = RegistryCredentials::new("me", "s3cret");
         cli_pull(
             &LumeCmd::plain(&bin),

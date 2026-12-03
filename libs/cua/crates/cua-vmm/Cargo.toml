@@ -76,6 +76,7 @@ libc = "0.2"
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_NetworkManagement_NetManagement", "Win32_Networking_WinSock", "Win32_Security", "Win32_Security_Authorization", "Win32_Storage_FileSystem", "Win32_Storage_Vhd", "Win32_System_Com", "Win32_System_IO", "Win32_System_Ioctl", "Win32_System_LibraryLoader", "Win32_System_ProcessStatus", "Win32_System_Services", "Win32_System_SystemInformation", "Win32_System_Threading", "Win32_UI_Shell"] }
 
 [dev-dependencies]
+cua-home = { workspace = true, features = ["test-support"] }
 # Opt-in QEMU test: the SDK client checks the guest accepts the delivered token.
 cua-spacesd-client.workspace = true
 tempfile = "3"

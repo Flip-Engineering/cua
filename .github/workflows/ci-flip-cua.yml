@@ -95,13 +95,32 @@ jobs:
           python3 .github/scripts/check_flip_actions.py static
           python3 -m unittest discover -s .github/scripts/tests -p test_check_flip_actions.py
       - name: Check release asset assembly
+        id: release_assets
         run: |
+          python3 -B libs/cua-spacesd/packaging/release/document_assets.py
+          python3 -B libs/cua-spacesd/packaging/release/document_assets.py --check
+          git -c safe.directory="$GITHUB_WORKSPACE" add --intent-to-add -- libs/cua-spacesd/packaging/release/ASSETS.md
+          git -c safe.directory="$GITHUB_WORKSPACE" diff --binary -- \
+            libs/cua-spacesd/packaging/release/ASSETS.md > "$RUNNER_TEMP/source-docs.patch"
+          if [[ -s "$RUNNER_TEMP/source-docs.patch" ]]; then
+            cat "$RUNNER_TEMP/source-docs.patch"
+            echo "drift=true" >> "$GITHUB_OUTPUT"
+            echo "::error::Refresh the release reference with python3 libs/cua-spacesd/packaging/release/document_assets.py."
+            exit 1
+          fi
           python3 -m unittest discover -s libs/cua-spacesd/packaging/release -p 'test_assemble.py'
           bash -n libs/cua-spacesd/packaging/release/build-hcs-guest.sh
           bash -n libs/cua-spacesd/packaging/release/publish.sh
           scratch="$(mktemp -d "$RUNNER_TEMP/flip-runsc-pytest.XXXXXX")"
           trap 'rm -rf -- "$scratch"' EXIT
           python3 -m pytest -q --basetemp "$scratch/pytest" libs/flip-runsc/tests
+      - name: Save the release documentation correction
+        if: failure() && steps.release_assets.outputs.drift == 'true'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: source-docs-patch
+          path: ${{ runner.temp }}/source-docs.patch
+          if-no-files-found: error
       - uses: dtolnay/rust-toolchain@4716b85f2fac3e324e64fa2810f6b5c3905760a5 # 1.97.1
       - uses: ./.github/actions/setup-protoc
       - name: Test driver process and timing fixtures

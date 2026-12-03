@@ -2,6 +2,8 @@
 //! shell script keeping containers as JSON files in a state directory and
 //! logging every call.
 
+use cua_home::test_support::write_executable;
+
 use std::path::{Path, PathBuf};
 
 use cua_vmm::RootfsResolver;
@@ -143,13 +145,10 @@ impl FakeContainer {
         let state = dir.path().join("state");
         std::fs::create_dir_all(state.join("c")).unwrap();
         let bin = dir.path().join("container");
-        std::fs::write(
+        write_executable(
             &bin,
             format!("#!/bin/bash\nS='{}'\n{SCRIPT}", state.display()),
-        )
-        .unwrap();
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        );
         Self { dir }
     }
 

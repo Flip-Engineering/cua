@@ -55,7 +55,7 @@ impl LumeSshExec {
         }
         inner.push_str(&req.script);
         let wrapper = format!(
-            "e=$(mktemp -t cua-exec) || exit 125; \
+            "e=$(mktemp \"${{TMPDIR:-/tmp}}/cua-exec.XXXXXXXX\") || exit 125; \
              ( /bin/sh -c {inner} ) 2>\"$e\"; rc=$?; \
              printf '\\036{marker}\\036%d\\036' \"$rc\"; \
              base64 < \"$e\"; rm -f \"$e\"; exit \"$rc\"",
@@ -233,7 +233,11 @@ impl GuestExec for LumeSshExec {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
+    use cua_home::test_support::write_executable;
+
     use super::*;
+    #[cfg(unix)]
     use std::time::Duration;
 
     fn deframe(chunks: &[&[u8]], nonce: &str) -> (Vec<u8>, Option<(i64, Vec<u8>)>) {
@@ -273,25 +277,21 @@ mod tests {
 
     /// A fake `lume` that runs the command it gets locally, the way
     /// `lume ssh` does: stderr merged into stdout, a trailing newline.
+    #[cfg(unix)]
     fn fake_lume(dir: &std::path::Path) -> String {
         let p = dir.join("lume");
-        std::fs::write(
+        write_executable(
             &p,
             "#!/bin/sh\n# lume ssh --timeout 0 <vm> <command>\n\
              [ \"$1\" = ssh ] || exit 64\n\
              [ \"$2\" = --timeout ] || exit 64\n\
              [ \"$4\" = cua-e2e-vm ] || { echo \"Error: VM '$4' not found\"; exit 1; }\n\
              /bin/sh -c \"$5\" 2>&1; rc=$?; echo; exit $rc\n",
-        )
-        .unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
-        }
+        );
         p.display().to_string()
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn separates_stderr_and_keeps_the_exit_code() {
         let dir = tempfile::tempdir().unwrap();
@@ -389,6 +389,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn a_missing_vm_reports_lumes_error() {
         let dir = tempfile::tempdir().unwrap();

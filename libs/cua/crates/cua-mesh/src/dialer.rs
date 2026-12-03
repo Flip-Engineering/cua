@@ -14,7 +14,6 @@
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::path::PathBuf;
-use std::sync::Arc;
 use std::time::Duration;
 
 use crate::{AuthProvider, Error, Forward, MEDIA_UDP_PORT, Mesh, MeshConfig, NodeKind, Result};
@@ -37,7 +36,7 @@ pub struct Route {
 }
 
 struct Entry {
-    forward: Arc<Forward>,
+    forward: Forward,
     route: Route,
 }
 
@@ -161,11 +160,10 @@ impl Dialer {
         let session = env_token
             .is_none()
             .then(|| hex::encode(crate::key::os_random::<24>()));
-        let forward = Arc::new(
-            self.mesh
-                .forward(peer.node_key, SPACESD_SERVICE, session.clone())
-                .await?,
-        );
+        let forward = self
+            .mesh
+            .forward(peer.node_key, SPACESD_SERVICE, session.clone())
+            .await?;
         let route = Route {
             local: forward.local,
             session,
@@ -198,8 +196,9 @@ impl Dialer {
 
     /// Drops the forward to `machine_id` (its path stopped answering).
     pub async fn forget(&self, machine_id: &str) {
-        if let Some(e) = self.forwards.lock().await.remove(machine_id) {
-            drop(e.forward);
+        let entry = self.forwards.lock().await.remove(machine_id);
+        if let Some(entry) = entry {
+            entry.forward.close().await;
         }
     }
 
@@ -207,9 +206,11 @@ impl Dialer {
     /// short of descriptors); the next [`Dialer::route`] opens a fresh one.
     /// Returns how many there were.
     pub async fn forget_all(&self) -> usize {
-        let mut forwards = self.forwards.lock().await;
-        let n = forwards.len();
-        forwards.clear();
+        let removed = std::mem::take(&mut *self.forwards.lock().await);
+        let n = removed.len();
+        for entry in removed.into_values() {
+            entry.forward.close().await;
+        }
         n
     }
 }

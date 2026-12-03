@@ -78,9 +78,27 @@ fn pulls(st: &FakeLume) -> Vec<String> {
         .collect()
 }
 
-/// One test, in order: the probe, the environment and the owned-VM records are
-/// process-wide.
+/// An unsupported host refuses the image before the registry sees a pull.
+#[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
 #[tokio::test]
+async fn developer_image_requires_apple_silicon_before_pulling() {
+    let _open = cua_vmm::network::hold_mode(cua_vmm::network::Mode::Legacy);
+    temp_home();
+    let state = Arc::new(Mutex::new(FakeLume::default()));
+    let rt = fake_lume::runtime(serve(state.clone()).await);
+    let err = rt.start(&spec("cua-dev-refused-here")).await.unwrap_err();
+    assert!(matches!(err, VmmError::UnsupportedImage { .. }), "{err}");
+    assert!(err.to_string().contains("Apple silicon"), "{err}");
+    assert!(pulls(&state.lock().unwrap()).is_empty());
+}
+
+/// One test, in order: the probe, the environment and the owned-VM records are
+/// process-wide. The public runtime requires Apple silicon for this image.
+#[cfg_attr(all(target_os = "macos", target_arch = "aarch64"), tokio::test)]
+#[cfg_attr(
+    not(all(target_os = "macos", target_arch = "aarch64")),
+    allow(dead_code)
+)]
 async fn the_published_image_is_pulled_building_is_the_fallback() {
     // About which image is pulled, not the network gateway Secure Spaces (on by default) needs.
     let _open = cua_vmm::network::hold_mode(cua_vmm::network::Mode::Legacy);

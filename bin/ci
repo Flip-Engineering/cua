@@ -709,6 +709,7 @@ WEB_PACKAGES = [
 # Text CI must keep containing for each local check (checked by --verify-sync).
 SYNC_REFS: List[Tuple[str, str, str]] = [
     # (check id prefix, workflow, text)
+    ("flip-release-docs", "ci-flip-cua.yml", "python3 -B libs/cua-spacesd/packaging/release/document_assets.py --check"),
     ("rust-fmt", "ci-cua-sdk.yml", "-- --check"),
     ("rust-clippy", "ci-cua-sdk.yml", "--all-targets --features cua-daemon/test-fixtures,cua-media-client/media-decode,cua-spaces-cli/contrib-modal -- -D warnings"),
     ("rust-test", "ci-cua-sdk.yml", "CUA_ENV_TEST_SANDBOX: \"1\""),
@@ -737,6 +738,11 @@ REQUIRED_TOOL_CHECKS = set(QUICK_COVERED_IDS.split(",")) if os.environ.get("CUA_
 def static_checks(changes: Changes, ctx: "Context") -> List[Check]:
     checks: List[Check] = []
     add = checks.append
+
+    if changes.touches(r"^libs/cua-spacesd/packaging/release/|^\.github/workflows/ci-flip-cua\.yml$"):
+        command = "python3 -B libs/cua-spacesd/packaging/release/document_assets.py"
+        add(Check("flip-release-docs", "Flip release payload reference", command + " --check",
+                  fix=command, safe_fix=True))
 
     if changes.touches(r"\.(rs|py|ts|tsx|js|mjs|swift|sh)$|^scripts/spdx-headers\.py$"):
         add(Check("spdx", "SPDX headers (FSL)", "python3 scripts/spdx-headers.py --fsl --check",
@@ -802,9 +808,12 @@ def static_checks(changes: Changes, ctx: "Context") -> List[Check]:
 
     docs_img = changes.touches(r"^(docs/|skills/|README\.md$|libs/.*README\.md$|libs/cua/crates/cua-image/src/(canonical|resolve)\.rs$|scripts/images/(check-docs-image-refs|doctor_ledger)\.py$|scripts/images/docs-image-refs-baseline\.json$)")
     if docs_img:
+        # The Flip fork consumes trycua's published VM images and their doctor receipts.
+        is_flip_fork = (github_repo() or "").lower() == "flip-engineering/cua"
+        ledger_remote = "https://github.com/trycua/cua.git" if is_flip_fork else "origin"
         c = Check("docs-image-refs", "docs image refs have passing doctor reports",
                   f'set -e; l="$(mktemp -d)"; trap \'rm -rf "$l"\' EXIT; '
-                  f'git fetch -q origin image-doctor-ledger 2>/dev/null && git archive FETCH_HEAD | tar -x -C "$l" || true; '
+                  f'git fetch -q {ledger_remote} image-doctor-ledger 2>/dev/null && git archive FETCH_HEAD | tar -x -C "$l" || true; '
                   f'b="$l/.base.json"; args=(--ledger "$l"); git show {changes.base}:scripts/images/docs-image-refs-baseline.json > "$b" 2>/dev/null && args+=(--baseline-base "$b"); '
                   f'python3 scripts/images/check-docs-image-refs.py "${{args[@]}}"',
                   tools=("crane",), hint="install crane: brew install crane")

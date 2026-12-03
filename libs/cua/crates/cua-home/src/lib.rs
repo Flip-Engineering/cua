@@ -33,6 +33,8 @@ pub mod env;
 pub mod experimental;
 pub mod filetable;
 pub mod plan_limit;
+#[cfg(feature = "test-support")]
+pub mod test_support;
 pub mod version;
 
 /// Environment variable that marks a test process.
