@@ -61,6 +61,28 @@ class RecoveryTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "unambiguously|more than once"):
             recovery.supervisor_config(contents + b"[supervisorctl]\nserverurl=unix:///run/supervisor.sock\n")
 
+    def test_only_the_two_bounded_daemon_log_defaults_may_be_added(self):
+        original = {"Type": "json-file", "Config": {"mode": "blocking"}}
+        bounded = {"mode": "blocking", "max-file": "5", "max-size": "100m"}
+        self.assertTrue(recovery.added_log_rotation(original, {"Type": "json-file", "Config": bounded}))
+        self.assertTrue(recovery.added_log_rotation(
+            {"Type": "json-file", "Config": {}},
+            {"Type": "json-file", "Config": {"max-file": "5", "max-size": "100m"}},
+        ))
+        for staged in ({"Type": "local", "Config": bounded},
+                       {"Type": "json-file", "Config": {**bounded, "max-file": "6"}},
+                       {"Type": "json-file", "Config": {**bounded, "max-size": "120m"}},
+                       {"Type": "json-file", "Config": {**bounded, "compress": "true"}},
+                       {"Type": "json-file", "Config": {**bounded, "mode": "non-blocking"}},
+                       {"Type": "json-file", "Config": {"max-file": "5", "max-size": "100m"}}):
+            with self.subTest(staged=staged):
+                self.assertFalse(recovery.added_log_rotation(original, staged))
+        for original_option in ("max-size", "max-file"):
+            self.assertFalse(recovery.added_log_rotation(
+                {"Type": "json-file", "Config": {original_option: bounded[original_option]}},
+                {"Type": "json-file", "Config": {"max-file": "5", "max-size": "100m"}},
+            ))
+
     def test_a_registered_gvisor_wins_and_a_required_one_cannot_fall_back(self):
         self.assertEqual(recovery.choose_runtime({"runc": {}, "runsc": {}}, "1"), "runsc")
         self.assertEqual(recovery.choose_runtime({"runc": {}, "runsc": {}}, ""), "runsc")
