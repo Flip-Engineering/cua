@@ -44,6 +44,39 @@ const APP_PROBE: Duration = Duration::from_millis(2500);
 const LOCAL_SPACES: usize = 10;
 const TOKEN: &str = "ada-token";
 
+/// An occupied on-disk registry must leave the app's probe timer runnable.
+#[tokio::test]
+async fn a_cold_connect_leaves_the_runtime_responsive_while_the_registry_is_busy() {
+    let home = tempfile::tempdir().unwrap();
+    let spaces = Spaces::builder().home(home.path()).build();
+    let holder = spaces.clone();
+    let (locked_tx, locked) = tokio::sync::oneshot::channel();
+    let (release, release_rx) = std::sync::mpsc::channel();
+    let hold = std::thread::spawn(move || {
+        let mut released = false;
+        holder
+            .registry()
+            .update_meta("local:held", |_| {
+                locked_tx.send(()).unwrap();
+                released = release_rx.recv_timeout(Duration::from_secs(2)).is_ok();
+            })
+            .unwrap();
+        released
+    });
+    locked.await.unwrap();
+    let connect = tokio::spawn(async move { spaces.space("local:missing").await });
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    let _ = release.send(());
+    assert!(
+        hold.join().unwrap(),
+        "a cold connect blocked the app's timer"
+    );
+    assert!(matches!(
+        connect.await.unwrap(),
+        Err(cua_spaces::Error::NotFound(_))
+    ));
+}
+
 fn size(var: &str, default: usize) -> usize {
     std::env::var(var)
         .ok()
