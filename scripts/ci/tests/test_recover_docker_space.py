@@ -41,6 +41,26 @@ class Names:
 
 
 class RecoveryTests(unittest.TestCase):
+    def test_only_the_two_selected_supervisor_values_change(self):
+        contents = (b"; /run/supervisor.sock\r\n[unix_http_server]\r\n"
+                    b"  file = /run/supervisor.sock ; keep this comment\r\nchmod=0700\r\n"
+                    b"[program:owner]\r\nfile=/run/supervisor.sock\r\nuser=private-user\r\n"
+                    b"[supervisorctl]\r\nServerURL: unix:///run/supervisor.sock\r\n")
+        expected = contents.replace(b"file = /run/", b"file = /dev/cua-").replace(b"unix:///run/", b"unix:///dev/cua-")
+        self.assertEqual(recovery.supervisor_config(contents), expected)
+        with self.assertRaisesRegex(ValueError, "owner-customized"):
+            recovery.supervisor_config(contents.replace(b"file = /run/supervisor.sock", b"file = /run/owner.sock"))
+        with self.assertRaisesRegex(ValueError, "private to root"):
+            recovery.supervisor_config(contents.replace(b"chmod=0700", b"chmod=0770"))
+        with self.assertRaisesRegex(ValueError, "single stock socket path"):
+            recovery.supervisor_config(contents.replace(b"  file =", b"other=owner setting\r\n  file ="))
+        with self.assertRaisesRegex(ValueError, "multiline"):
+            recovery.supervisor_config(contents.replace(b"chmod=0700", b"    extra setting\r\nchmod=0700"))
+        with self.assertRaisesRegex(ValueError, "owner-customized"):
+            recovery.supervisor_config(contents.replace(b".sock ;", b".sock;"))
+        with self.assertRaisesRegex(ValueError, "unambiguously|more than once"):
+            recovery.supervisor_config(contents + b"[supervisorctl]\nserverurl=unix:///run/supervisor.sock\n")
+
     def test_a_registered_gvisor_wins_and_a_required_one_cannot_fall_back(self):
         self.assertEqual(recovery.choose_runtime({"runc": {}, "runsc": {}}, "1"), "runsc")
         self.assertEqual(recovery.choose_runtime({"runc": {}, "runsc": {}}, ""), "runsc")

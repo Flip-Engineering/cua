@@ -36,7 +36,7 @@ On a Linux Docker Engine host using the overlay2 driver, an operator can move an
 
 Use the Cua home and local Docker socket of the enrolled host. If the enrolled daemon listens outside `$cua_home/cua.sock`, pass its absolute socket path with `--daemon-socket`. The operator needs root access on that host, Python 3.11 or later, GNU tar and enough free Docker storage for another copy of the guest filesystem. Keep the Space stopped during preparation and the name switch.
 
-```sh
+```sh skip="local-vm"
 space=my-space
 cua_home=/absolute/path/to/the/enrolled/cua/home
 engine=/var/run/docker.sock
@@ -47,13 +47,15 @@ sudo python3 "$recovery" prepare "$space" --source-id "$source_id" --cua-home "$
 sudo python3 "$recovery" activate "$space" --source-id "$source_id" --cua-home "$cua_home" --docker-socket "$engine"
 ```
 
+For the known Linux desktop image whose stock supervisor cannot hard-link its control socket on a persistent gVisor root filesystem, pass `--stock-linux-supervisor` to `prepare`. The tool checks the immutable image and the two socket keys in the original regular configuration file. A private, read-only runtime view retains every other byte, including owner-edited settings, and keeps the control socket root-private under `/dev`. A customized socket value stops preparation before any name switch. The receipt records source and derived configuration digests.
+
 Preparation streams the filesystem directly into a stopped replacement. It retains the original image reference and contents, file owners, permissions, extended attributes, ACLs, hard links, symlinks and modification times below the mount root. Linux gives the overlay mount root a fresh timestamp each time it opens. The recovery tool creates any stale Unix socket entries in the replacement as unbound nodes. The guest services reopen their own sockets after power-on. The private receipt under `$cua_home/docker/offline-recovery` records the original and replacement container IDs, verification digest and socket count. No guest data enters a reusable image.
 
 Activation compares both cold filesystems with the saved digest before transferring the existing Space name. Power it on through the enrolled host's normal owner view or `cua sandbox resume local:my-space`. Cua installs the Space's current firewall rules before starting its guest. The engine can assign a fresh port to a dynamic loopback publication.
 
 To restore the previous container name, first stop the replacement and retain any work created since activation. Rollback parks that replacement with its own filesystem and returns the original container to its previous name in the stopped state.
 
-```sh
+```sh skip="local-vm"
 sudo python3 "$recovery" rollback "$space" --source-id "$source_id" --cua-home "$cua_home" --docker-socket "$engine"
 ```
 
