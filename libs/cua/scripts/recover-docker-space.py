@@ -534,6 +534,20 @@ def supervisor_view(engine, source, network, folder, requested):
     return str(path) + ":" + SUPERVISOR_CONF + ":ro"
 
 
+BOUNDED_JSON_LOG_ROTATION = {"max-file": "5", "max-size": "100m"}
+
+
+def added_log_rotation(original, staged):
+    # Docker fills missing json-file options from its current engine
+    # defaults on create. An explicit prior option must always survive.
+    if not isinstance(original, dict) or original.get("Type") != "json-file":
+        return False
+    options = original.get("Config")
+    if not isinstance(options, dict) or not BOUNDED_JSON_LOG_ROTATION.keys().isdisjoint(options):
+        return False
+    return staged == {**original, "Config": {**options, **BOUNDED_JSON_LOG_ROTATION}}
+
+
 def check_candidate(engine, source, network, state):
     candidate = engine.container(state["candidate"])
     config, host = expected_config(source, network, state)
@@ -541,6 +555,8 @@ def check_candidate(engine, source, network, state):
     # The daemon can report its default as null or false after a create.
     host["OomKillDisable"] = bool(host.get("OomKillDisable"))
     actual_host["OomKillDisable"] = bool(actual_host.get("OomKillDisable"))
+    if added_log_rotation(host.get("LogConfig"), actual_host.get("LogConfig")):
+        host["LogConfig"] = actual_host["LogConfig"]
     require(candidate["Image"] == source["Image"] and candidate["Config"] == config
             and actual_host == host,
             "The staged immutable image, process configuration or host configuration is different.")
@@ -573,6 +589,9 @@ def prepare(engine, name, source, network, state, path):
     candidate = check_candidate(engine, source, network, state)
     require(same_name(candidate, state["stage"]) and stopped(candidate)
             and candidate["State"]["StartedAt"].startswith("0001-"), "The staging container has already run or moved.")
+    if added_log_rotation(source["HostConfig"].get("LogConfig"), candidate["HostConfig"].get("LogConfig")):
+        state["added_json_file_rotation"] = BOUNDED_JSON_LOG_ROTATION
+        print("The replacement rotates its Docker json-file logs at 100m and retains five files.", flush=True)
     print("Checking the stopped original filesystem.", flush=True)
     sockets = []
     original = canonical_tree(engine, ident, sockets)
