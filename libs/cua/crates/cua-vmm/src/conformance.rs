@@ -252,6 +252,18 @@ pub fn capabilities(backend: BackendKind) -> Capabilities {
             claim: true,
             prepare: false,
         },
+        BackendKind::Hcs => Capabilities {
+            guests: &["linux"],
+            archs: &["x86_64"],
+            pause: false,
+            checkpoint: false,
+            fork: false,
+            kvm: false,
+            nested_virt: false,
+            forwarded: true,
+            claim: false,
+            prepare: false,
+        },
         // Apple's runtime helper owns the VM: no pause, no snapshots.
         BackendKind::Containerization => Capabilities {
             guests: &["linux"],
@@ -429,6 +441,17 @@ pub fn entries() -> &'static [Entry] {
             needs: "an Apple silicon Mac with Lume and a macOS image",
             cases: MACOS_CASES,
             not_runnable: None,
+        },
+        Entry {
+            id: "hcs-microvm",
+            backend: BackendKind::Hcs,
+            kind: "microvm",
+            runtime: "hcs",
+            hosts: &["windows"],
+            guest: "linux",
+            needs: "a Windows x86-64 host with Virtual Machine Platform and the My Flip HCS provider",
+            cases: &[Case::Policy],
+            not_runnable: Some("the My Flip HCS provider needs enforced internet-only networking"),
         },
         Entry {
             id: "qemu-docker",

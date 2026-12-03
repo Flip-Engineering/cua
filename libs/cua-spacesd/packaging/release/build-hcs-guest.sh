@@ -31,7 +31,7 @@ git -C "$source_dir" checkout -q --detach "$revision"
 
 # Build the VMBus drivers and the filesystems PID 1 needs directly into the kernel.
 cp "$source_dir/arch/x86/configs/config-wsl" "$source_dir/.config"
-options=(HYPERV HYPERV_STORAGE HYPERV_NET HYPERV_VSOCKETS DXGKRNL VSOCKETS
+options=(HYPERV SCSI BLK_DEV_SD HYPERV_STORAGE HYPERV_NET HYPERV_VSOCKETS DXGKRNL VSOCKETS
          BLK_DEV_INITRD DEVTMPFS EXT4_FS SQUASHFS SQUASHFS_ZLIB OVERLAY_FS
          NET_9P NET_9P_FD 9P_FS)
 config=()

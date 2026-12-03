@@ -112,6 +112,8 @@ pub enum BackendKind {
     Managed,
     /// A Firecracker microVM booting an OCI rootfs (Linux/KVM hosts).
     Firecracker,
+    /// A Linux VM booting an OCI rootfs through Windows Host Compute Service.
+    Hcs,
     /// A lightweight VM per OCI image through Apple's Containerization
     /// framework (its `container` CLI; macOS 26 on Apple silicon).
     Containerization,
@@ -130,6 +132,7 @@ impl BackendKind {
             BackendKind::Container => "container",
             BackendKind::Managed => "managed",
             BackendKind::Firecracker => "firecracker",
+            BackendKind::Hcs => "hcs",
             BackendKind::Containerization => "containerization",
             BackendKind::Vz => "vz",
         }

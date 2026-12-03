@@ -20,6 +20,7 @@ pub mod derive;
 pub mod gpu;
 pub mod lease;
 pub mod owned;
+pub mod private_store;
 pub mod ssh;
 
 use std::path::PathBuf;
@@ -225,15 +226,13 @@ pub struct LumeConfig {
 impl Default for LumeConfig {
     fn default() -> Self {
         let channel = CuaChannel::current();
+        let root = default_root();
         Self {
             channel,
-            url: serving_url(&crate::local_network::lume_base_with(
-                channel,
-                std::env::var("LUME_API").ok().as_deref(),
-            )),
+            url: serving_url(&crate::local_network::lume_base()),
             spawn_serve: true,
             allow_install: false,
-            root: default_root(),
+            root,
             ip_timeout: Duration::from_secs(300),
             pull_timeout: Duration::from_secs(3600),
             leases_path: lease::LEASES_PATH.into(),
@@ -508,9 +507,16 @@ pub fn lume_cmd() -> Result<Option<LumeCmd>> {
 /// (`lume attach`: [`LumeCmd::argv`]).
 pub fn lume_cmd_for(channel: CuaChannel) -> Result<Option<LumeCmd>> {
     match lume_bin_for(channel) {
-        Some(bin) => Ok(Some(LumeCmd::new(channel, &default_root(), bin)?)),
+        Some(bin) => Ok(Some(lume_cmd_in(channel, &default_root(), bin)?)),
         None => Ok(None),
     }
+}
+
+fn lume_cmd_in(channel: CuaChannel, root: &std::path::Path, bin: PathBuf) -> Result<LumeCmd> {
+    Ok(match private_store::Store::read(root)? {
+        Some(store) => LumeCmd::isolated(root, bin, &store.vm_dir())?,
+        None => LumeCmd::new(channel, root, bin)?,
+    })
 }
 
 /// State for Linux disk conversions and seeds, and the private config and
@@ -600,7 +606,12 @@ impl Drop for CloneGuard {
 
 impl LumeRuntime {
     pub fn new(cfg: LumeConfig) -> Self {
-        let client = LumeClient::new(serving_url(&cfg.url));
+        let url = match private_store::Store::read(&cfg.root) {
+            Ok(Some(store)) => store.url(),
+            Ok(None) => cfg.url.clone(),
+            Err(_) => "http://127.0.0.1:0".into(),
+        };
+        let client = LumeClient::new(serving_url(&url));
         Self {
             cfg,
             client,
@@ -739,7 +750,7 @@ impl LumeRuntime {
     /// own VM directory.
     fn lume(&self) -> Result<Option<LumeCmd>> {
         match self.bin() {
-            Some(bin) => Ok(Some(LumeCmd::new(self.cfg.channel, &self.cfg.root, bin)?)),
+            Some(bin) => Ok(Some(lume_cmd_in(self.cfg.channel, &self.cfg.root, bin)?)),
             None => Ok(None),
         }
     }
@@ -756,6 +767,9 @@ impl LumeRuntime {
     /// Where this runtime's Lume keeps VMs by default (`~/.lume`, or
     /// Local's `~/.lume-local` / `$LUME_HOME`).
     fn vm_dir(&self) -> PathBuf {
+        if let Ok(Some(store)) = private_store::Store::read(&self.cfg.root) {
+            return store.vm_dir();
+        }
         crate::storage::default_lume_dir(
             self.cfg.channel,
             &host::home_dir(),
@@ -776,6 +790,14 @@ impl LumeRuntime {
     /// `builtin` run a current Lume on the next free port instead and use
     /// that from then on; `system` uses it and names it in a failed start.
     pub async fn ensure_serving(&self) -> Result<()> {
+        if let Some(store) = private_store::Store::read(&self.cfg.root)? {
+            let _lock = store.lock_server().await?;
+            return if self.client.reachable().await {
+                store.check_server(&self.client).await
+            } else {
+                self.spawn_serve().await
+            };
+        }
         if self.client.reachable().await {
             let url = self.client.base();
             if self
@@ -806,6 +828,15 @@ impl LumeRuntime {
             return Ok(());
         }
         self.spawn_serve().await
+    }
+
+    /// Stop only a Lume process that Cua started for this private store.
+    #[cfg(target_os = "macos")]
+    pub async fn stop_private_server(&self) -> Result<()> {
+        private_store::Store::read(&self.cfg.root)?
+            .ok_or_else(|| VmmError::invalid("this provider has no private Lume store"))?
+            .stop_server(&self.client)
+            .await
     }
 
     /// The `lume serve` at `old_url` is Lume `old` (too old): use a current
@@ -928,7 +959,7 @@ impl LumeRuntime {
             }
         };
         std::fs::create_dir_all(&self.cfg.root)?;
-        let lume = LumeCmd::new(self.cfg.channel, &self.cfg.root, &bin)?;
+        let lume = lume_cmd_in(self.cfg.channel, &self.cfg.root, bin.clone())?;
         if source == builtin::LumeSource::System
             && let Some(v) = builtin::binary_version(&lume).filter(|v| !builtin::new_enough(v))
         {
@@ -942,7 +973,10 @@ impl LumeRuntime {
         }
         // No `lume serve` answers, so none of its pulls runs: a pull a
         // killed serve left half-made in its temp dir is only taking space.
-        sweep_pull_dirs_for(&lume, &lume_temp_dir(), STALE_PULL_DIR_IDLE);
+        let store = private_store::Store::read(&self.cfg.root)?;
+        if store.is_none() {
+            sweep_pull_dirs_for(&lume, &lume_temp_dir(), STALE_PULL_DIR_IDLE);
+        }
         let log = std::fs::File::create(self.cfg.root.join("serve.log"))?;
         let mut cmd = lume.command();
         cmd.args(["serve", "--port", &self.port().to_string()])
@@ -954,15 +988,37 @@ impl LumeRuntime {
             use std::os::unix::process::CommandExt;
             cmd.process_group(0); // outlive this process; not tied to our terminal
         }
-        let child = cmd.spawn()?;
+        let mut child = cmd.spawn()?;
+        #[cfg(target_os = "macos")]
+        if let Some(store) = &store
+            && let Err(error) = store.remember_server(child.id())
+        {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(error);
+        }
         tracing::info!(pid = child.id(), "started lume serve");
         let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
         while tokio::time::Instant::now() < deadline {
             if self.client.reachable().await {
+                if let Some(store) = &store
+                    && let Err(error) = store.check_server(&self.client).await
+                {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(error);
+                }
                 *self.accepted.lock().unwrap_or_else(|e| e.into_inner()) = Some(self.client.base());
                 return Ok(());
             }
+            if let Some(exit) = child.try_wait()? {
+                return Err(VmmError::other(format!("lume serve exited with {exit}")));
+            }
             tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+        if store.is_some() {
+            let _ = child.kill();
+            let _ = child.wait();
         }
         Err(VmmError::other(format!(
             "started `lume serve` but {} did not answer within 30s (see {})",

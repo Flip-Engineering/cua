@@ -49,6 +49,10 @@
 pub mod agent;
 pub mod assets;
 pub mod fcapi;
+#[cfg(windows)]
+pub mod hcs;
+#[cfg(windows)]
+mod hvsock;
 pub mod qmp;
 pub mod rootfs;
 pub mod vz;

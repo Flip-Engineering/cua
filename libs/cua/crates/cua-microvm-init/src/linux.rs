@@ -14,8 +14,8 @@ use std::time::{Duration, Instant};
 
 use base64::Engine as _;
 use cua_microvm_init::{
-    BootConfig, Exec, ExecFrame, Identity, PORT, Reply, Request, TOKEN_FILE, group_lookup,
-    passwd_lookup, split_user, table_listens,
+    BootConfig, Exec, ExecFrame, HCS_SCSI_LAYOUT, Identity, PORT, Reply, Request, TOKEN_FILE,
+    group_lookup, passwd_lookup, split_user, table_listens,
 };
 
 const B64: base64::engine::GeneralPurpose = base64::engine::general_purpose::STANDARD;
@@ -93,6 +93,31 @@ fn mkdir(p: &str) {
     let _ = std::fs::create_dir_all(p);
 }
 
+fn mount_base_disk(device: &str) -> std::io::Result<()> {
+    mount(device, "/base", "squashfs", libc::MS_RDONLY, "")
+        .or_else(|_| mount(device, "/base", "ext4", libc::MS_RDONLY, "noload"))
+}
+
+/// VMBus discovers disks asynchronously after Linux starts PID 1.
+fn wait_for_scsi_disks(base: &str, writable: &str) -> std::io::Result<()> {
+    use std::os::unix::fs::FileTypeExt as _;
+
+    let block_device = |device| {
+        std::fs::metadata(device).is_ok_and(|metadata| metadata.file_type().is_block_device())
+    };
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while !block_device(base) || !block_device(writable) {
+        if Instant::now() >= deadline {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                format!("waiting for Hyper-V SCSI disks {base} and {writable}"),
+            ));
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    Ok(())
+}
+
 /// Mounts the image under an overlay and switches root into it.
 fn switch_root() -> std::io::Result<()> {
     for d in ["/dev", "/proc", "/sys", "/base", "/rw", "/newroot"] {
@@ -114,10 +139,16 @@ fn switch_root() -> std::io::Result<()> {
         libc::MS_NOSUID | libc::MS_NODEV | libc::MS_NOEXEC,
         "",
     )?;
-    // The image is an ext4 on virtio-pmem mapped with DAX (every VM reads
-    // the host's page cache) and the scratch disk the only block device;
-    // or a squashfs on the first block device and the scratch disk second.
-    let scratch = if Path::new("/dev/pmem0").exists() {
+    let cmdline = std::fs::read_to_string("/proc/cmdline")?;
+    let scratch = if cmdline
+        .split_whitespace()
+        .any(|word| word == HCS_SCSI_LAYOUT)
+    {
+        wait_for_scsi_disks("/dev/sda", "/dev/sdb")?;
+        mount_base_disk("/dev/sda")?;
+        "/dev/sdb"
+    } else if Path::new("/dev/pmem0").exists() {
+        // DAX lets each VM read the host's page cache for the base image.
         mount(
             "/dev/pmem0",
             "/base",
@@ -128,6 +159,8 @@ fn switch_root() -> std::io::Result<()> {
         .or_else(|_| mount("/dev/pmem0", "/base", "ext4", libc::MS_RDONLY, "noload"))?;
         "/dev/vda"
     } else {
+        // This retains the original virtio mount options, including ext4
+        // journal replay for older base images built by that runtime.
         if mount("/dev/vda", "/base", "squashfs", libc::MS_RDONLY, "").is_err() {
             mount("/dev/vda", "/base", "ext4", libc::MS_RDONLY, "")?;
         }

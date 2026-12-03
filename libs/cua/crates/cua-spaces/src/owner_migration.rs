@@ -3,12 +3,13 @@
 use std::path::Path;
 
 use cua_sandbox_core::{PowerState, StateStore};
+use serde::{Deserialize, Serialize};
 
 use crate::error::{Error, Result};
 use crate::{SpaceId, registry::Registry};
 
 /// A locally registered VM in the owner's namespace.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
 pub struct OwnerVm {
     /// The canonical local Space identifier.
     pub id: String,
@@ -19,6 +20,10 @@ pub struct OwnerVm {
     /// The last power state recorded by the source provider.
     pub recorded_power: PowerState,
 }
+
+mod journal;
+#[cfg(unix)]
+pub use journal::{Journal, Migration, Phase};
 
 /// Read one Cua home's registry and sandbox records without starting a daemon.
 ///
