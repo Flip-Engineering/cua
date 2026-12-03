@@ -30,6 +30,35 @@ print(info.summary, info.enforcement, info.always_blocked)
 
 From the command line, `cua spaces create --network lan` picks a preset, and `cua network show` and `cua network set` read and change it later.
 
+## Recover a stopped Docker Space made on the default bridge
+
+On a Linux Docker Engine host using the overlay2 driver, an operator can move an existing local runc Space to its current Cua tree with `libs/cua/scripts/recover-docker-space.py`. The original container stays stopped at its immutable ID. The replacement uses the enrolled daemon’s current runtime, plus the same image, command, environment, owner registration and loopback port configuration. A host with a registered gVisor runtime uses `runsc`. Preparation and activation both fail if that host requires gVisor and its runtime is unavailable. The tool supports Spaces with manual restart, a private process namespace and a filesystem entirely inside the container. It checks for mounts, attached sidecars, device access and added capabilities before copying.
+
+Use the Cua home and local Docker socket of the enrolled host. If the enrolled daemon listens outside `$cua_home/cua.sock`, pass its absolute socket path with `--daemon-socket`. The operator needs root access on that host, Python 3.11 or later, GNU tar and enough free Docker storage for another copy of the guest filesystem. Keep the Space stopped during preparation and the name switch.
+
+```sh skip="local-vm"
+space=my-space
+cua_home=/absolute/path/to/the/enrolled/cua/home
+engine=/var/run/docker.sock
+source_id=$(docker --host "unix://$engine" inspect --format '{{.Id}}' "$space")
+recovery=libs/cua/scripts/recover-docker-space.py
+
+sudo python3 "$recovery" prepare "$space" --source-id "$source_id" --cua-home "$cua_home" --docker-socket "$engine"
+sudo python3 "$recovery" activate "$space" --source-id "$source_id" --cua-home "$cua_home" --docker-socket "$engine"
+```
+
+For the known Linux desktop image whose stock supervisor cannot hard-link its control socket on a persistent gVisor root filesystem, pass `--stock-linux-supervisor` to `prepare`. The tool checks the immutable image and the two socket keys in the original regular configuration file. A private, read-only runtime view retains every other byte, including owner-edited settings, and keeps the control socket root-private under `/dev`. A customized socket value stops preparation before any name switch. The receipt records source and derived configuration digests.
+
+Preparation streams the filesystem directly into a stopped replacement. It retains the original image reference and contents, file owners, permissions, extended attributes, ACLs, hard links, symlinks and modification times below the mount root. Linux gives the overlay mount root a fresh timestamp each time it opens. The recovery tool creates any stale Unix socket entries in the replacement as unbound nodes. The guest services reopen their own sockets after power-on. The private receipt under `$cua_home/docker/offline-recovery` records the original and replacement container IDs, verification digest and socket count. No guest data enters a reusable image.
+
+If the old JSON file log driver had no rotation size or count, Docker can add its current limits when creating the replacement. The tool accepts and records the specific pair of five files at 100m each. It checks all existing logging options and rejects any other newly added option or driver change. Repeating preparation after a configuration check reuses the same verified, never-started staging ID from the private receipt.\n\nActivation compares both cold filesystems with the saved digest before transferring the existing Space name. Power it on through the enrolled host's normal owner view or `cua sandbox resume local:my-space`. Cua installs the Space's current firewall rules before starting its guest. The engine can assign a fresh port to a dynamic loopback publication.
+
+To restore the previous container name, first stop the replacement and retain any work created since activation. Rollback parks that replacement with its own filesystem and returns the original container to its previous name in the stopped state.
+
+```sh skip="local-vm"
+sudo python3 "$recovery" rollback "$space" --source-id "$source_id" --cua-home "$cua_home" --docker-socket "$engine"
+```
+
 ## Presets
 
 | Preset | Reaches |
