@@ -31,4 +31,5 @@ include_dir = "0.7"
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 
 [dev-dependencies]
+cua-home = { workspace = true, features = ["test-support"] }
 tempfile.workspace = true

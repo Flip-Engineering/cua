@@ -1091,12 +1091,26 @@ pub struct Forward {
     stop: coord::tokio_util_cancel::Token,
 }
 
+impl Forward {
+    fn cancel(&self) {
+        self.stop.cancel();
+        for task in &self.tasks {
+            task.abort();
+        }
+    }
+
+    /// Stop accepting connections and wait until the local sockets are released.
+    pub(crate) async fn close(mut self) {
+        self.cancel();
+        for task in self.tasks.drain(..) {
+            let _ = task.await;
+        }
+    }
+}
+
 impl Drop for Forward {
     fn drop(&mut self) {
-        self.stop.cancel();
-        for t in &self.tasks {
-            t.abort();
-        }
+        self.cancel();
     }
 }
 
