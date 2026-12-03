@@ -1,21 +1,21 @@
 #!/usr/bin/env python3
 """Keep a stopped Docker Space's original container while securing its replacement."""
 import argparse
+import configparser
 from contextlib import contextmanager
 import fcntl
 import hashlib
 import http.client
-import io
 import json
 import os
 from pathlib import Path
 import re
+import shutil
 import socket
 import stat
 import subprocess
 import struct
 import sys
-import tarfile
 import tempfile
 import uuid
 from urllib.parse import quote, urlencode
@@ -145,10 +145,9 @@ def enrolled_runtime(engine, home, daemon_socket):
     configured_home = settings.get("CUA_HOME")
     default_home = Path(settings.get("HOME", "/")) / (".cua-local" if program == "cua-local" else ".cua")
     require(home == Path(configured_home or default_home), "The daemon and selected Space use different Cua homes.")
-    endpoint = settings.get("DOCKER_HOST")
-    if endpoint:
-        require(endpoint.startswith("unix://") and os.path.samefile(endpoint.removeprefix("unix://"), engine.path),
-                "The enrolled daemon uses a different Docker engine.")
+    endpoint = settings.get("DOCKER_HOST") or "unix:///var/run/docker.sock"
+    require(endpoint.startswith("unix://") and os.path.samefile(endpoint.removeprefix("unix://"), engine.path),
+            "The enrolled daemon uses a different Docker engine.")
     require(settings.get("CUA_SECURE_DEFAULT", "").strip().lower() not in {"0", "false", "off", "no"},
             "The enrolled daemon does not have Secure Spaces active.")
     return choose_runtime(engine.json("GET", "/info")["Runtimes"], settings.get("CUA_REQUIRE_GVISOR", ""))
@@ -205,8 +204,8 @@ def ensure_network(engine, spec):
 @contextmanager
 def root_files(engine, ident):
     # The Engine owns mounting and unmounting. The open export holds its
-    # merged view. The only direct writes create inert socket inodes in
-    # a verified, never-started replacement, a file type absent from tar.
+    # merged view. Cold filesystem repairs use this view only in a verified,
+    # never-started replacement and anchor every operation on directory fds.
     graph = engine.container(ident).get("GraphDriver") or {}
     require(graph.get("Name") == "overlay2", "This Linux host recovery requires Docker's overlay2 driver.")
     mount = Path((graph.get("Data") or {}).get("MergedDir") or "")
@@ -336,27 +335,76 @@ def restore_sockets(engine, source, target, sockets):
                 os.utime(parent, ns=times)
 
 
-def copy_tree(engine, source, target):
-    # Docker's archive upload merges directories. Rebuild a deleted base file's
-    # outer directory first so copying cannot silently resurrect the file.
-    deleted_roots = set()
-    for change in engine.json("GET", f"/containers/{source}/changes") or []:
-        if change["Kind"] == 2:
-            parts = change["Path"].lstrip("/").split("/")
-            require(len(parts) > 1, "A removed root-level entry requires a separate migration.")
-            deleted_roots.add(parts[0])
-    if deleted_roots:
-        buffer = io.BytesIO()
-        with tarfile.open(mode="w", fileobj=buffer) as archive:
-            for name in sorted(deleted_roots):
-                archive.addfile(tarfile.TarInfo(name))
-        engine.upload(target, buffer.getvalue())
+def remove_deleted(engine, source, target):
+    # Archive upload merges existing directories. Remove precisely the base
+    # entries missing from the source instead of rebuilding their ancestors.
+    changes = engine.json("GET", f"/containers/{source}/changes") or []
+    deleted = [change["Path"] for change in changes if change["Kind"] == 2]
+    with root_files(engine, target) as root:
+        for name in sorted(deleted, key=lambda path: path.count("/")):
+            parts = name.removeprefix("/").split("/")
+            require(name.startswith("/") and all(part not in {"", ".", ".."} for part in parts),
+                    "An invalid guest removal was reported.")
+            try:
+                with guest_directory(root, "/".join(parts[:-1])) as parent:
+                    value = os.stat(parts[-1], dir_fd=parent, follow_symlinks=False)
+                    if stat.S_ISDIR(value.st_mode):
+                        require(shutil.rmtree.avoids_symlink_attacks, "This host needs fd-based directory removal.")
+                        shutil.rmtree(parts[-1], dir_fd=parent)
+                    else:
+                        os.unlink(parts[-1], dir_fd=parent)
+            except FileNotFoundError:
+                # The Docker diff can include descendants of removed directories.
+                pass
+
+
+def copy_unmounted_config(engine, source, target):
+    # Docker's archive writer sees the runtime bind even on a stopped
+    # container. Write the unmodified original underneath it. The mounted
+    # copy is private and never exposed to this filesystem transfer.
+    with (root_files(engine, source) as left, root_files(engine, target) as right,
+          guest_directory(left, "etc/supervisor") as src, guest_directory(right, "etc/supervisor") as dst):
+        flags = os.O_NOFOLLOW | os.O_NONBLOCK | os.O_NOATIME
+        original = os.open("supervisord.conf", flags | os.O_RDONLY, dir_fd=src)
+        with os.fdopen(original, "rb") as inp:
+            info = os.fstat(original)
+            require(stat.S_ISREG(info.st_mode) and info.st_nlink == 1,
+                    "A hard-linked or nonregular supervisor configuration requires a separate migration.")
+            dest = os.open("supervisord.conf", flags | os.O_WRONLY, dir_fd=dst)
+            with os.fdopen(dest, "wb") as out:
+                existing = os.fstat(dest)
+                require(stat.S_ISREG(existing.st_mode) and existing.st_nlink == 1,
+                        "The replacement supervisor configuration is not a single regular file.")
+                os.ftruncate(dest, 0)
+                shutil.copyfileobj(inp, out)
+                out.flush()
+                os.fchown(dest, info.st_uid, info.st_gid)
+                os.fchmod(dest, stat.S_IMODE(info.st_mode))
+                attrs = os.listxattr(original)
+                for attr in set(os.listxattr(dest)) - set(attrs):
+                    os.removexattr(dest, attr)
+                for attr in attrs:
+                    os.setxattr(dest, attr, os.getxattr(original, attr))
+                os.utime(dest, ns=(info.st_atime_ns, info.st_mtime_ns))
+                os.fsync(dest)
+
+
+def copy_tree(engine, source, target, mounted_config=False):
+    candidate = engine.container(target)
+    require(source != target and stopped(candidate) and candidate["State"]["StartedAt"].startswith("0001-"),
+            "Copying requires a separate, never-started replacement.")
+    remove_deleted(engine, source, target)
+    if mounted_config:
+        copy_unmounted_config(engine, source, target)
     # Docker export omits ordinary extended attributes. GNU tar reads the
     # engine's pinned merged view and emits them for Docker's archive writer.
     with root_files(engine, source) as root:
         command = ["tar", "--create", "--file=-", "--format=pax", "--numeric-owner",
                    "--xattrs", "--xattrs-include=*", "--acls", "--selinux", "--one-file-system",
-                   "--sparse", "--atime-preserve=system", "--directory", f"/proc/self/fd/{root}", "."]
+                   "--sparse", "--atime-preserve=system", "--directory", f"/proc/self/fd/{root}"]
+        if mounted_config:
+            command.append("--exclude=." + SUPERVISOR_CONF)
+        command.append(".")
         with subprocess.Popen(command, pass_fds=(root,), stdout=subprocess.PIPE,
                               stderr=subprocess.DEVNULL) as archive:
             try:
@@ -388,7 +436,102 @@ def expected_config(source, network, state):
     host["NetworkMode"] = network["name"]
     host["Runtime"] = network["runtime"]
     host["CapDrop"] = sorted(set(host.get("CapDrop") or []) | {"NET_RAW"})
+    if network.get("supervisor_view"):
+        host["Binds"] = [network["supervisor_view"]]
     return config, host
+
+
+STOCK_LINUX_IMAGE = "sha256:868dca03ec0a5aa1c9250c70dc3ebfaa99c6a509e34132eedfb59a5273b4c3ad"
+SUPERVISOR_CONF = "/etc/supervisor/supervisord.conf"
+
+
+def supervisor_config(contents):
+    targets = {
+        (b"unix_http_server", b"file"): (b"/run/supervisor.sock", b"/dev/cua-supervisor.sock"),
+        (b"supervisorctl", b"serverurl"): (b"unix:///run/supervisor.sock", b"unix:///dev/cua-supervisor.sock"),
+    }
+    # Check INI semantics independently of the byte-preserving replacement.
+    # Never report a parser exception: it can include the original line.
+    parsed = configparser.RawConfigParser(inline_comment_prefixes=(";", "#"))
+    try:
+        parsed.read_string(contents.decode("latin-1"))
+        mode = int(parsed.get("unix_http_server", "chmod", fallback="0700"), 8)
+        owner = parsed.get("unix_http_server", "chown", fallback="").split(":", 1)[0]
+        service_user = parsed.get("supervisord", "user", fallback="root")
+    except (ValueError, configparser.Error):
+        raise ValueError("The private supervisor configuration could not be read unambiguously.") from None
+    require(not mode & 0o077 and owner in {"", "root", "0"} and service_user in {"root", "0"},
+            "The existing supervisor control socket must be private to root.")
+    seen = set()
+    sections = set()
+    current = None
+    lines = []
+    target_indent = None
+    for line in contents.splitlines(keepends=True):
+        meaningful = line.strip(b" \t\r\n")
+        if meaningful and not meaningful.startswith((b";", b"#")):
+            indent = len(line) - len(line.lstrip(b" \t"))
+            require(target_indent is None or indent <= target_indent,
+                    "A multiline supervisor socket setting requires separate review.")
+            target_indent = None
+        section = re.fullmatch(rb"[ \t]*\[([^]\r\n]+)\][ \t]*(?:[;#][^\r\n]*)?(?:\r\n|\n|\r)?", line)
+        if section:
+            current = section[1]
+            if current in (b"unix_http_server", b"supervisorctl"):
+                require(current not in sections, "A supervisor socket section occurs more than once.")
+                sections.add(current)
+        option = re.fullmatch(rb"([ \t]*)([\w.-]+)([ \t]*[=:][ \t]*)([^\r\n]*)(\r\n|\n|\r)?", line)
+        if option and (key := (current, option[2].lower())) in targets:
+            old, new = targets[key]
+            value = re.fullmatch(re.escape(old) + rb"([ \t]*|[ \t]+[;#][^\r\n]*)", option[4])
+            require(key not in seen and value is not None, "A supervisor socket key is duplicated or owner-customized.")
+            seen.add(key)
+            target_indent = len(option[1])
+            line = option[1] + option[2] + option[3] + new + value[1] + (option[5] or b"")
+        lines.append(line)
+    require(seen == set(targets), "The expected two supervisor socket keys are missing.")
+    for (section, option), (old, _) in targets.items():
+        require(parsed.get(section.decode(), option.decode(), fallback="") == old.decode(),
+                "A supervisor socket key does not describe a single stock socket path.")
+    return b"".join(lines)
+
+
+def supervisor_view(engine, source, network, folder, requested):
+    runtime = engine.json("GET", "/info")["Runtimes"].get("runsc") or {}
+    affected = (network["runtime"] == "runsc" and source["Image"] == STOCK_LINUX_IMAGE
+                and "--overlay2=none" in (runtime.get("runtimeArgs") or [])
+                and source["Config"].get("Cmd") == ["/opt/cua/desktop/entrypoint.sh"])
+    if not affected:
+        require(not requested, "The stock supervisor compatibility option does not apply to this image and runtime.")
+        return None
+    require(requested, "This stock Linux image needs --stock-linux-supervisor on the persistent gVisor rootfs.")
+    with root_files(engine, source["Id"]) as root, guest_directory(root, "etc/supervisor") as parent:
+        fd = os.open("supervisord.conf", os.O_RDONLY | os.O_NOFOLLOW | os.O_NOATIME | os.O_NONBLOCK, dir_fd=parent)
+        with os.fdopen(fd, "rb") as stream:
+            details = os.fstat(stream.fileno())
+            require(stat.S_ISREG(details.st_mode), "The guest's active supervisor configuration is not a regular file.")
+            original = stream.read()
+    corrected = supervisor_config(original)
+    network["supervisor_digests"] = {"source": digest(original), "derived": digest(corrected)}
+    # A specific owner may have customized every other setting in this file.
+    # Keep the derived copy inside this operator's private directory and
+    # preserve the guest file's original read access through the mount.
+    path = folder / ("supervisor-" + source["Id"] + "-" + digest(corrected) + ".conf")
+    access = stat.S_IMODE(details.st_mode) & 0o555
+    if path.exists():
+        result = path.lstat()
+        require(stat.S_ISREG(result.st_mode) and result.st_uid == details.st_uid and result.st_gid == details.st_gid
+                and stat.S_IMODE(result.st_mode) == access and path.read_bytes() == corrected,
+                "The private supervisor view has changed.")
+    else:
+        with tempfile.NamedTemporaryFile("wb", dir=folder, delete=False) as temp:
+            temp.write(corrected)
+            temp.flush()
+            os.fchown(temp.fileno(), details.st_uid, details.st_gid)
+            os.fchmod(temp.fileno(), access)
+            os.fsync(temp.fileno())
+        os.replace(temp.name, path)
+    return str(path) + ":" + SUPERVISOR_CONF + ":ro"
 
 
 def check_candidate(engine, source, network, state):
@@ -434,7 +577,7 @@ def prepare(engine, name, source, network, state, path):
     sockets = []
     original = canonical_tree(engine, ident, sockets)
     print("Copying into the stopped replacement.", flush=True)
-    copy_tree(engine, ident, candidate["Id"])
+    copy_tree(engine, ident, candidate["Id"], bool(network.get("supervisor_view")))
     restore_sockets(engine, ident, candidate["Id"], sockets)
     restored = canonical_tree(engine, candidate["Id"])
     require(original == restored, "The complete cold filesystem check differs. Both containers have been retained.")
@@ -484,6 +627,7 @@ def main():
     parser.add_argument("--source-id", required=True, help="full immutable ID of the stopped original container")
     parser.add_argument("--cua-home", type=Path, required=True, help="absolute home of the enrolled Cua runtime")
     parser.add_argument("--docker-socket", type=Path, required=True, help="the enrolled runtime's local engine socket")
+    parser.add_argument("--stock-linux-supervisor", action="store_true", help="use the read-only stock Linux supervisor fix on its affected immutable gVisor image")
     parser.add_argument("--daemon-socket", type=Path, help="enrolled Cua daemon socket (default CUA_HOME/cua.sock)")
     args = parser.parse_args()
     require(re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", args.name)
@@ -520,9 +664,18 @@ def main():
             if state.get("candidate"):
                 require(state.get("runtime") == settings["runtime"], "The enrolled runtime differs from the prepared one.")
             state["runtime"] = settings["runtime"]
+            if args.action == "prepare" or state.get("candidate"):
+                original = (checked_source(engine, args.name, args.source_id, settings) if args.action == "prepare"
+                            else engine.container(args.source_id))
+                opted = args.stock_linux_supervisor or state.get("stock_supervisor", False)
+                settings["supervisor_view"] = supervisor_view(engine, original, settings, folder, opted)
+                state["stock_supervisor"] = bool(settings["supervisor_view"])
+                if settings.get("supervisor_digests"):
+                    if state.get("candidate"):
+                        require(state.get("supervisor_config") == settings["supervisor_digests"], "The owner supervisor configuration changed after staging.")
+                    state["supervisor_config"] = settings["supervisor_digests"]
         if args.action == "prepare":
-            source = checked_source(engine, args.name, args.source_id, settings)
-            prepare(engine, args.name, source, settings, state, path)
+            prepare(engine, args.name, original, settings, state, path)
         else:
             place(engine, args.name, state, settings, args.action == "activate")
         print(f"{args.action} completed. Private receipt: {path}")
@@ -531,5 +684,5 @@ def main():
 if __name__ == "__main__":
     try:
         main()
-    except (OSError, ValueError, KeyError, tarfile.TarError, http.client.HTTPException) as error:
+    except (OSError, ValueError, KeyError, http.client.HTTPException) as error:
         sys.exit(str(error))
