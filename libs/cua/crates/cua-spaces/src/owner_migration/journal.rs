@@ -78,7 +78,15 @@ pub struct Journal {
     path: PathBuf,
     migration: Migration,
     saved: Option<Saved>,
-    _lock: File,
+    lock: File,
+}
+
+impl Drop for Journal {
+    fn drop(&mut self) {
+        // A child between fork and exec can retain this open file description.
+        // Release the flock when its Journal ends, even while that duplicate is open.
+        let _ = self.lock.unlock();
+    }
 }
 
 impl Journal {
@@ -127,13 +135,14 @@ impl Journal {
             }
             std::fs::TryLockError::Error(e) => e.into(),
         })?;
-        let saved = read_saved(&path, &migration)?;
-        Ok(Self {
+        let mut journal = Self {
             path,
             migration,
-            saved,
-            _lock: lock,
-        })
+            saved: None,
+            lock,
+        };
+        journal.saved = read_saved(&journal.path, &journal.migration)?;
+        Ok(journal)
     }
 
     /// The latest durable checkpoint, or no migration yet.
@@ -274,7 +283,7 @@ mod tests {
         }];
         assert_eq!(Journal::inspect(&path, &migration).unwrap(), None);
         assert!(!path.with_extension("lock").exists());
-        {
+        let inherited = {
             let mut journal = Journal::open(&path, migration.clone()).unwrap();
             assert_eq!(journal.phase(), None);
             journal.prepare(source.clone()).unwrap();
@@ -284,8 +293,16 @@ mod tests {
                     if reason == "another owner migration holds this journal"
             ));
             journal.advance(Phase::UndoStarted).unwrap();
-        }
+            // A child between fork and exec retains the same open file description.
+            journal.lock.try_clone().unwrap()
+        };
         let mut journal = Journal::open(&path, migration.clone()).unwrap();
+        drop(inherited);
+        assert!(matches!(
+            Journal::open(&path, migration.clone()),
+            Err(Error::InvalidArgument(reason))
+                if reason == "another owner migration holds this journal"
+        ));
         assert_eq!(journal.phase(), Some(Phase::UndoStarted));
         assert_eq!(journal.source(), Some(source.as_slice()));
         assert!(matches!(
