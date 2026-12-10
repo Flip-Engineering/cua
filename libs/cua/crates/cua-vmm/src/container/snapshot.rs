@@ -632,7 +632,8 @@ impl Helper {
     /// restores it (`cua suspend`). `cuda`: cuda-checkpoint's path inside the
     /// container, for a Space whose programs may hold GPU state.
     pub async fn suspend(&self, id: &str, dir: &str, cuda: Option<&str>) -> Result<()> {
-        let mut argv = vec![WRAPPER_PATH, "cua", "suspend", id, dir];
+        let wrapper = wrapper_path();
+        let mut argv = vec![wrapper.as_str(), "cua", "suspend", id, dir];
         argv.extend(cuda);
         self.run_ok(&argv, Duration::from_secs(600)).await.map(drop)
     }
@@ -641,7 +642,10 @@ impl Helper {
     /// (`None` when it resumed with its programs or was not suspended).
     pub async fn cold(&self, id: &str) -> Result<Option<String>> {
         let out = self
-            .run_ok(&[WRAPPER_PATH, "cua", "cold", id], Duration::from_secs(30))
+            .run_ok(
+                &[&wrapper_path(), "cua", "cold", id],
+                Duration::from_secs(30),
+            )
             .await?;
         let reason = out.trim();
         Ok((!reason.is_empty()).then(|| reason.to_string()))
