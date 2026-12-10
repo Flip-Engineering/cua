@@ -436,6 +436,10 @@ def expected_config(source, network, state):
     host["NetworkMode"] = network["name"]
     host["Runtime"] = network["runtime"]
     host["CapDrop"] = sorted(set(host.get("CapDrop") or []) | {"NET_RAW"})
+    if host["Runtime"] == "runsc":
+        # Match the normal gVisor create path. The guest volume helper
+        # needs this capability inside gVisor's sandbox to remount FUSE.
+        host["CapAdd"] = ["SYS_ADMIN"]
     if network.get("supervisor_view"):
         host["Binds"] = [network["supervisor_view"]]
     return config, host
