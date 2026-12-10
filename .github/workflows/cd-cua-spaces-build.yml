@@ -18,6 +18,9 @@ name: "CD: Cua Spaces build (shadow)"
 # bundles and release-artifacts.json (made at the tag), Electron macOS (beta
 # only). The macOS dSYMs go to Sentry, not into the build set.
 #
+# On Flip-Engineering/cua only the plan and pin check run. The desktop
+# producers and shadow build require GitHub-hosted runners.
+#
 # Trigger: push to main when a release input changes (paths below). A push
 # runs only the producer stages (the SwiftUI Rust slice and the Electron macOS
 # natives, which the tag run restores); the signed shadow build below them runs
@@ -127,7 +130,9 @@ jobs:
     name: Plan
     # The signing environment is restricted to main; so is this workflow.
     if: github.ref == 'refs/heads/main'
-    runs-on: ubuntu-latest
+    runs-on:
+      group: baton2-native-homelab
+      labels: [self-hosted, Linux, X64, baton2-native-linux-x64]
     timeout-minutes: 10
     permissions:
       contents: read
@@ -138,7 +143,7 @@ jobs:
       # still fill the caches the tag run restores, but the signed installers
       # (the shadow build, about 145k weighted runner min/wk) are built only
       # for a manual run, the nightly call and `force`.
-      shadow: ${{ github.event_name != 'push' }}
+      shadow: ${{ github.repository != 'Flip-Engineering/cua' && github.event_name != 'push' }}
       reuse_run: ${{ steps.plan.outputs.reuse_run }}
       version: ${{ steps.plan.outputs.version }}
       # The Electron apps' version: the version without +build metadata.
@@ -215,7 +220,9 @@ jobs:
     name: cua-spacesd pin is published
     needs: plan
     if: needs.plan.outputs.skip != 'true'
-    runs-on: ubuntu-latest
+    runs-on:
+      group: baton2-native-homelab
+      labels: [self-hosted, Linux, X64, baton2-native-linux-x64]
     timeout-minutes: 45
     permissions:
       contents: read
@@ -238,7 +245,7 @@ jobs:
   slice:
     name: Producer, SwiftUI Rust
     needs: [plan, spacesd-published]
-    if: needs.plan.outputs.skip != 'true'
+    if: github.repository != 'Flip-Engineering/cua' && needs.plan.outputs.skip != 'true'
     uses: ./.github/workflows/ci-cua-spaces-rust-slice.yml
     permissions:
       contents: read
@@ -248,7 +255,7 @@ jobs:
   natives-mac:
     name: Producer, Electron macOS natives
     needs: [plan, spacesd-published]
-    if: needs.plan.outputs.skip != 'true' && inputs.channel != 'nightly'
+    if: github.repository != 'Flip-Engineering/cua' && needs.plan.outputs.skip != 'true' && inputs.channel != 'nightly'
     uses: ./.github/workflows/cd-cua-spaces-natives-main.yml
     permissions:
       contents: read

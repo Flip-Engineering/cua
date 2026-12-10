@@ -1,0 +1,145 @@
+name: "CI: Flip Cua tests"
+
+on:
+  pull_request:
+    paths:
+      - "libs/cua-driver/rust/**"
+      - "libs/cua/**"
+      - "libs/cua-spacesd/**"
+      - ".github/workflows/ci-flip-cua.yml"
+      - ".github/workflows/cd-cua-spacesd.yml"
+      - "libs/flip-qemu/**"
+      - "libs/flip-runsc/**"
+      - ".github/flip-active-workflows.txt"
+      - ".github/scripts/check_flip_actions.py"
+      - ".github/scripts/tests/test_check_flip_actions.py"
+  push:
+    branches: [main]
+    paths:
+      - "libs/cua-driver/rust/**"
+      - "libs/cua/**"
+      - "libs/cua-spacesd/**"
+      - ".github/workflows/ci-flip-cua.yml"
+      - ".github/workflows/cd-cua-spacesd.yml"
+      - "libs/flip-qemu/**"
+      - "libs/flip-runsc/**"
+      - ".github/flip-active-workflows.txt"
+      - ".github/scripts/check_flip_actions.py"
+      - ".github/scripts/tests/test_check_flip_actions.py"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: flip-cua-tests-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  tests:
+    # Self-hosted runners must only execute code from this repository's branches.
+    if: github.repository == 'Flip-Engineering/cua' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
+    runs-on:
+      group: baton2-native-homelab
+      labels: [self-hosted, Linux, X64, docker-linux]
+    container:
+      image: ubuntu:24.04
+      # Reap orphaned test children and allow the Spaces scale fixtures' sockets.
+      options: --init --ulimit nofile=65536:65536
+    timeout-minutes: 90
+    defaults:
+      run:
+        shell: bash
+    env:
+      CARGO_BUILD_JOBS: "4"
+      CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+      CUA_TELEMETRY: "0"
+      DO_NOT_TRACK: "1"
+    steps:
+      - name: Set test scratch paths
+        run: |
+          {
+            printf 'CARGO_TARGET_DIR=%s/flip-cua-target\n' "$RUNNER_TEMP"
+            printf 'TMPDIR=%s\n' "$RUNNER_TEMP"
+          } >> "$GITHUB_ENV"
+      - name: Install Linux build dependencies
+        env:
+          DEBIAN_FRONTEND: noninteractive
+        run: |
+          apt-get -o Acquire::Retries=3 update
+          apt-get -o Acquire::Retries=3 install -y --no-install-recommends \
+            build-essential ca-certificates clang cmake curl git perl pkg-config python3 python3-pytest unzip \
+            libssl-dev libx11-dev libx11-xcb-dev libxcb1-dev libxext-dev libxi-dev libxtst-dev \
+            libxrandr-dev libxfixes-dev libxdamage-dev libxkbcommon-dev libxkbcommon-x11-dev \
+            libwayland-dev libdbus-1-dev libudev-dev libpipewire-0.3-dev libspa-0.2-dev libei-dev \
+            xauth xvfb
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Select the product test suites
+        id: scope
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          full=true
+          if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then
+            changed=$(git -c safe.directory="$GITHUB_WORKSPACE" diff --name-only "$BASE_SHA" HEAD -- \
+              libs/cua libs/cua-driver/rust .cargo rust-toolchain.toml)
+            if [[ -z "$changed" ]]; then full=false; fi
+          fi
+          echo "full=$full" >> "$GITHUB_OUTPUT"
+      - name: Check the fork's test runner policy
+        run: |
+          python3 .github/scripts/check_flip_actions.py static
+          python3 -m unittest discover -s .github/scripts/tests -p test_check_flip_actions.py
+      - name: Check release asset assembly
+        id: release_assets
+        run: |
+          python3 -B libs/cua-spacesd/packaging/release/document_assets.py
+          python3 -B libs/cua-spacesd/packaging/release/document_assets.py --check
+          git -c safe.directory="$GITHUB_WORKSPACE" add --intent-to-add -- libs/cua-spacesd/packaging/release/ASSETS.md
+          git -c safe.directory="$GITHUB_WORKSPACE" diff --binary -- \
+            libs/cua-spacesd/packaging/release/ASSETS.md > "$RUNNER_TEMP/source-docs.patch"
+          if [[ -s "$RUNNER_TEMP/source-docs.patch" ]]; then
+            cat "$RUNNER_TEMP/source-docs.patch"
+            echo "drift=true" >> "$GITHUB_OUTPUT"
+            echo "::error::Refresh the release reference with python3 libs/cua-spacesd/packaging/release/document_assets.py."
+            exit 1
+          fi
+          python3 -m unittest discover -s libs/cua-spacesd/packaging/release -p 'test_assemble.py'
+          bash -n libs/cua-spacesd/packaging/release/build-hcs-guest.sh
+          bash -n libs/cua-spacesd/packaging/release/publish.sh
+          scratch="$(mktemp -d "$RUNNER_TEMP/flip-runsc-pytest.XXXXXX")"
+          trap 'rm -rf -- "$scratch"' EXIT
+          python3 -m pytest -q --basetemp "$scratch/pytest" libs/flip-runsc/tests
+      - name: Save the release documentation correction
+        if: failure() && steps.release_assets.outputs.drift == 'true'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: source-docs-patch
+          path: ${{ runner.temp }}/source-docs.patch
+          if-no-files-found: error
+      - uses: dtolnay/rust-toolchain@4716b85f2fac3e324e64fa2810f6b5c3905760a5 # 1.97.1
+      - uses: ./.github/actions/setup-protoc
+      - name: Test driver process and timing fixtures
+        if: steps.scope.outputs.full == 'true'
+        env:
+          RUST_TEST_THREADS: "1"
+        working-directory: libs/cua-driver/rust
+        run: cargo test --locked --no-fail-fast -p cua-driver -p cua-driver-core
+      - name: Test the Linux platform and cursor crates
+        if: steps.scope.outputs.full == 'true'
+        working-directory: libs/cua-driver/rust
+        run: cargo test --locked --no-fail-fast -p platform-linux -p cursor-overlay -p cursor-theme-cli
+      - name: Test the sandbox, VMM and Spaces crates
+        if: steps.scope.outputs.full == 'true'
+        working-directory: libs/cua
+        run: cargo test --locked --no-fail-fast -p cua-sandbox-core -p cua-vmm -p cua-spaces
+      - name: Test the guest daemon
+        working-directory: libs/cua-spacesd
+        run: cargo test --locked --no-fail-fast -p cua-spacesd -p cua-spacesd-server -p cua-spacesd-session
+      - name: Give the work folder back to the runner's user
+        if: always()
+        run: chown -hR "$(stat -c %u:%g "$RUNNER_WORKSPACE")" "$GITHUB_WORKSPACE" "$RUNNER_TEMP"

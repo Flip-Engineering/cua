@@ -178,8 +178,10 @@ package.
 Releases are built by `.github/workflows/cd-cua-spacesd.yml` for tag
 `cua-spacesd-v<version>` (release-please component `cua-spacesd`).
 `VERSION` and the workspace version in `Cargo.toml` always match; release-please
-bumps both. `packaging/release/package.sh` lists the assets and which installer
-uses each. `packaging/release/build-linux-docker.sh` reproduces the Linux job
+bumps both. The [release payload reference](packaging/release/ASSETS.md) lists
+the filenames the assembler requires for standard and Flip releases.
+`packaging/release/package.sh` describes which installer uses each archive.
+`packaging/release/build-linux-docker.sh` reproduces the Linux job
 locally in debian:11.
 
 The `cua` CLI bakes `VERSION` and `cua host setup` downloads that release, so

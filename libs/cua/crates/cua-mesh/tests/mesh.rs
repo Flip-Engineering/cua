@@ -59,10 +59,14 @@ async fn node_on_media_port(
 
 /// Serves `echo` streams on a machine: every byte comes back.
 fn serve_echo(machine: &Mesh) {
+    serve_echo_for(machine, "echo");
+}
+
+fn serve_echo_for(machine: &Mesh, service: &'static str) {
     let m = machine.clone();
     tokio::spawn(async move {
         while let Some(incoming) = m.accept().await {
-            assert_eq!(incoming.header.service, "echo");
+            assert_eq!(incoming.header.service, service);
             tokio::spawn(async move {
                 let (mut r, mut w) = tokio::io::split(incoming.stream);
                 let _ = tokio::io::copy(&mut r, &mut w).await;
@@ -382,19 +386,7 @@ async fn loopback_forwards_carry_tcp_and_udp() {
     let machine = node(&coord, NodeKind::Machine, dir.path(), "m", false).await;
     let client = node(&coord, NodeKind::Client, dir.path(), "c", false).await;
     serve_echo(&machine);
-    // A local UDP echo service on the machine, served on the media port.
-    let udp_echo = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
-    let echo_addr = udp_echo.local_addr().unwrap();
-    tokio::spawn(async move {
-        let mut buf = [0u8; 2048];
-        loop {
-            let (n, src) = udp_echo.recv_from(&mut buf).await.unwrap();
-            udp_echo.send_to(&buf[..n], src).await.unwrap();
-        }
-    });
-    machine
-        .serve_udp(cua_mesh::MEDIA_UDP_PORT, echo_addr)
-        .unwrap();
+    serve_udp_echo(&machine, cua_mesh::MEDIA_UDP_PORT).await;
     wait_peer(&client, &machine.node_key()).await;
 
     let fwd = client
@@ -421,6 +413,67 @@ async fn loopback_forwards_carry_tcp_and_udp() {
         }
     }
     assert!(ok, "udp echo over the mesh");
+}
+
+async fn serve_udp_echo(machine: &Mesh, port: u16) {
+    let udp_echo = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let echo_addr = udp_echo.local_addr().unwrap();
+    tokio::spawn(async move {
+        let mut buf = [0u8; 2048];
+        loop {
+            let (n, src) = udp_echo.recv_from(&mut buf).await.unwrap();
+            udp_echo.send_to(&buf[..n], src).await.unwrap();
+        }
+    });
+    machine.serve_udp(port, echo_addr).unwrap();
+}
+
+/// Both eviction paths end an active TCP connection and release the UDP readers' shared port.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn forgetting_a_route_releases_its_active_udp_socket() {
+    let dir = tempfile::tempdir().unwrap();
+    let coord = FakeCoordinator::start(Mode::Account).await;
+    let machine = node(&coord, NodeKind::Machine, dir.path(), "m", false).await;
+    serve_echo_for(&machine, cua_mesh::dialer::SPACESD_SERVICE);
+    serve_udp_echo(&machine, cua_mesh::MEDIA_UDP_PORT).await;
+    let mut cfg = MeshConfig::new(
+        coord.url.clone(),
+        NodeKind::Client,
+        None,
+        static_auth(vec![]),
+    );
+    cfg.stun = vec![coord.stun.to_string()];
+    let dialer = cua_mesh::dialer::Dialer::start_with_config(cfg, READY)
+        .await
+        .unwrap();
+
+    for all in [false, true] {
+        let route = dialer.route("machine-m", None, READY).await.unwrap();
+        let mut stream = tokio::net::TcpStream::connect(route.local).await.unwrap();
+        stream.write_all(b"x").await.unwrap();
+        let mut byte = [0u8];
+        stream.read_exact(&mut byte).await.unwrap();
+        assert_eq!(&byte, b"x");
+        let flows = (0..16).map(|_| udp_echoes(route.local, 20));
+        let replies = futures_util::future::join_all(flows).await;
+        assert!(
+            replies.into_iter().all(|answered| answered),
+            "every source received a reply"
+        );
+        if all {
+            assert_eq!(dialer.forget_all().await, 1);
+        } else {
+            dialer.forget("machine-m").await;
+        }
+        std::net::UdpSocket::bind(route.local).expect("eviction released the UDP port");
+        let closed = tokio::time::timeout(READY, stream.read(&mut byte))
+            .await
+            .expect("eviction ended the active TCP connection");
+        assert!(
+            matches!(closed, Ok(0))
+                || closed.is_err_and(|e| e.kind() == std::io::ErrorKind::ConnectionReset)
+        );
+    }
 }
 
 /// Whether a datagram sent to the forward's UDP side comes back echoed
@@ -463,16 +516,7 @@ async fn the_media_udp_port_is_configurable() {
     let local_client =
         node_on_media_port(&coord, NodeKind::Client, dir.path(), "l", false, LOCAL_PORT).await;
     serve_echo(&machine);
-    let udp_echo = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
-    let echo_addr = udp_echo.local_addr().unwrap();
-    tokio::spawn(async move {
-        let mut buf = [0u8; 2048];
-        loop {
-            let (n, src) = udp_echo.recv_from(&mut buf).await.unwrap();
-            udp_echo.send_to(&buf[..n], src).await.unwrap();
-        }
-    });
-    machine.serve_udp(LOCAL_PORT, echo_addr).unwrap();
+    serve_udp_echo(&machine, LOCAL_PORT).await;
     wait_peer(&local_client, &machine.node_key()).await;
     wait_peer(&default_client, &machine.node_key()).await;
 

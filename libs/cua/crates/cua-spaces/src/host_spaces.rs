@@ -671,6 +671,14 @@ impl HostSpacesServer {
     /// ([`cua_cluster::NodeConfig::detect`]) less what the Spaces it
     /// provides reserve.
     pub async fn jobs(&self) -> Result<Arc<cua_cluster::NodeJobs>> {
+        self.jobs_with(crate::host_jobs::SpacesExecutor::local(self.spaces.clone()))
+            .await
+    }
+
+    async fn jobs_with(
+        &self,
+        executor: impl std::future::Future<Output = crate::host_jobs::SpacesExecutor> + Send,
+    ) -> Result<Arc<cua_cluster::NodeJobs>> {
         self.jobs
             .get_or_try_init(|| async {
                 let home = self.spaces.home_dir().to_path_buf();
@@ -684,7 +692,7 @@ impl HostSpacesServer {
                 let machine =
                     cua_cluster::machine::MachineExecutor::new(&home, move || host_spacesd(&host))
                         .with_peer_router(router.clone());
-                let exec = crate::host_jobs::SpacesExecutor::local(self.spaces.clone())
+                let exec = executor
                     .await
                     .with_peer_router(router)
                     .with_machine(machine, crate::host_jobs::dedicated(self.host()));
@@ -5454,3 +5462,6 @@ mod fork_kind_tests {
         );
     }
 }
+
+#[cfg(test)]
+mod host_jobs_tests;

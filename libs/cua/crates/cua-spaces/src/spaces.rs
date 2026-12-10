@@ -483,6 +483,7 @@ impl SpacesBuilder {
                 probe_timeout: self.probe_timeout.unwrap_or(DEFAULT_PROBE_TIMEOUT),
                 download_dir,
                 connections: tokio::sync::Mutex::new(HashMap::new()),
+                connect_registry: Default::default(),
                 connected_sessions: Default::default(),
                 connecting: Default::default(),
                 dial_backoff: Default::default(),
@@ -721,6 +722,8 @@ pub(crate) struct Inner {
     probe_timeout: Duration,
     pub(crate) download_dir: PathBuf,
     connections: tokio::sync::Mutex<HashMap<String, Space>>,
+    /// Queue cold registry lookups before they occupy a blocking-pool thread.
+    connect_registry: tokio::sync::Mutex<()>,
     /// The relay session (online, connected at) of the computer behind each
     /// cached connection when it was made: a computer that reconnected since
     /// (its cua-spacesd restarted) is dialed again ([`session_changed`]).
@@ -1975,27 +1978,38 @@ impl Spaces {
     }
 
     async fn connect_space(&self, id: SpaceId, key: String) -> Result<Space> {
-        // Read once: everything below this connect asks this record.
-        let record = self.inner.registry.get(&key)?;
-        let name = match (&id, &record) {
-            (_, Some(record)) => Some(record.name.clone()),
-            (SpaceId::Relay { machine_id }, None) => Some(
-                self.inner
-                    .relay_cache
-                    .lock()
-                    .expect("relay cache")
-                    .iter()
-                    .find(|m| &m.id == machine_id)
-                    .map(|m| m.name.clone())
-                    .unwrap_or_default(),
-            ),
-            (_, None) => {
-                return Err(Error::NotFound(format!(
-                    "Space {key} is not registered (add it with add_space)"
-                )));
-            }
+        // File reads and the registry's synchronous lock can wait behind other
+        // connects. Keep the app's probe deadlines and unrelated network duties
+        // runnable while the registry serves one cold lookup at a time.
+        let (id, key, record, name, credential) = {
+            let _turn = self.inner.connect_registry.lock().await;
+            let inner = self.inner.clone();
+            tokio::task::spawn_blocking(move || {
+                let record = inner.registry.get(&key)?;
+                let name = match (&id, &record) {
+                    (_, Some(record)) => Some(record.name.clone()),
+                    (SpaceId::Relay { machine_id }, None) => Some(
+                        inner
+                            .relay_cache
+                            .lock()
+                            .expect("relay cache")
+                            .iter()
+                            .find(|m| &m.id == machine_id)
+                            .map(|m| m.name.clone())
+                            .unwrap_or_default(),
+                    ),
+                    (_, None) => {
+                        return Err(Error::NotFound(format!(
+                            "Space {key} is not registered (add it with add_space)"
+                        )));
+                    }
+                };
+                let credential = inner.registry.credential(&key)?.unwrap_or_default();
+                Ok::<_, Error>((id, key, record, name, credential))
+            })
+            .await
+            .map_err(|e| Error::Cancelled(format!("the Space registry lookup ended: {e}")))??
         };
-        let credential = self.inner.registry.credential(&key)?.unwrap_or_default();
         // One of your computers that the relay lists as offline, and that
         // did not answer, is not dialed again on every poll
         // (`crate::dial_backoff`). An online one is always dialed: its
@@ -3315,7 +3329,6 @@ impl Spaces {
             name: name.clone(),
             fresh,
         });
-        let timeout = opts.timeout.unwrap_or(Duration::from_secs(600));
         let mut create = CreateOptions::new(ProviderKind::Local, &image).name(&name);
         create.kind = opts.kind;
         create.runtime = opts.runtime.clone();
@@ -3343,7 +3356,7 @@ impl Spaces {
         create.env = opts.env.clone();
         create.env.insert("CUA_ENV_TOKEN".into(), token.clone());
         create.env_token = Some(token.clone());
-        create.ready_timeout = timeout;
+        create.ready_timeout = opts.timeout.unwrap_or(create.ready_timeout);
         create.ready_timeout_given = opts.timeout.is_some();
         create.command = opts.command.clone().filter(|c| !c.is_empty());
         create.gpu = opts.gpu.clone().filter(|g| !g.trim().is_empty());

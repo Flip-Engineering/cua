@@ -490,6 +490,13 @@ fn active_port_endpoint(pid: i64) -> Result<Option<OwnedEndpoint>, BrowserRefusa
     let Some(user_data_dir) = user_data_dir_for_pid(pid)? else {
         return Ok(None);
     };
+    profile_port_endpoint(pid, &user_data_dir)
+}
+
+fn profile_port_endpoint(
+    pid: i64,
+    user_data_dir: &std::path::Path,
+) -> Result<Option<OwnedEndpoint>, BrowserRefusal> {
     let text = match std::fs::read_to_string(user_data_dir.join("DevToolsActivePort")) {
         Ok(text) => text,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -957,6 +964,17 @@ impl BrowserPlatform for LinuxBrowserPlatform {
         Ok(None)
     }
 
+    async fn discover_spawned_endpoint(
+        &self,
+        pid: i64,
+        expected_ws_url: &str,
+    ) -> Result<Option<OwnedEndpoint>, BrowserRefusal> {
+        // The isolated profile has the exact WebSocket route. Chromium may
+        // open that listener before it answers /json/version. Prove its
+        // socket still belongs to the launched process tree.
+        Ok(active_port_endpoint(pid)?.filter(|endpoint| endpoint.ws_url == expected_ws_url))
+    }
+
     async fn discover_existing_profile_endpoint(
         &self,
         pid: i64,
@@ -1407,6 +1425,103 @@ impl BrowserPlatform for LinuxBrowserPlatform {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn isolated_profile_requires_the_exact_owned_loopback_listener_without_http_discovery() {
+        use std::io::{BufRead, BufReader, Read};
+        use std::net::TcpListener;
+        use std::os::unix::process::CommandExt;
+        use std::process::{Command, Stdio};
+
+        const PROFILE_ARG: &str = "--user-data-dir=";
+        if std::env::args().next().unwrap().starts_with(PROFILE_ARG) {
+            let owned = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+            let non_loopback = TcpListener::bind(("0.0.0.0", 0)).unwrap();
+            println!(
+                "ports: {} {}",
+                owned.local_addr().unwrap().port(),
+                non_loopback.local_addr().unwrap().port()
+            );
+            // Keep both listeners open without serving HTTP, until the parent closes stdin.
+            std::io::stdin().read_to_end(&mut Vec::new()).unwrap();
+            return;
+        }
+
+        let profile = tempfile::tempdir().unwrap();
+        let port_file = profile.path().join("DevToolsActivePort");
+        let mut child = Command::new(std::env::current_exe().unwrap())
+            .arg0(format!("{PROFILE_ARG}{}", profile.path().display()))
+            .args([
+                "--exact",
+                concat!(
+                    module_path!(),
+                    "::isolated_profile_requires_the_exact_owned_loopback_listener_without_http_discovery"
+                )
+                .split_once("::")
+                .unwrap()
+                .1,
+                "--nocapture",
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut output = BufReader::new(child.stdout.take().unwrap());
+        let ports = output
+            .by_ref()
+            .lines()
+            .map_while(Result::ok)
+            .find_map(|line| line.strip_prefix("ports: ").map(str::to_owned))
+            .unwrap();
+        let (owned, non_loopback) = ports.split_once(' ').unwrap();
+        let pid = i64::from(child.id());
+        let route = "/devtools/browser/owned";
+        let ws_url = format!("ws://127.0.0.1:{owned}{route}");
+        let platform = LinuxBrowserPlatform::default();
+
+        std::fs::write(&port_file, format!("{owned}\n{route}\n")).unwrap();
+        let endpoint = platform.discover_spawned_endpoint(pid, &ws_url).await;
+        let wrong_route = platform
+            .discover_spawned_endpoint(pid, &format!("{ws_url}-other"))
+            .await;
+        std::fs::write(&port_file, format!("{non_loopback}\n{route}\n")).unwrap();
+        let non_loopback = platform
+            .discover_spawned_endpoint(pid, &format!("ws://127.0.0.1:{non_loopback}{route}"))
+            .await;
+
+        assert!(child.wait().unwrap().success());
+        let endpoint = endpoint
+            .unwrap()
+            .expect("the exact owned loopback endpoint");
+        assert_eq!(endpoint.ws_url, ws_url);
+        assert_eq!(endpoint.ownership.owner_pid, pid);
+        assert!(wrong_route.unwrap().is_none());
+        assert!(non_loopback.unwrap().is_none());
+    }
+
+    #[test]
+    fn profile_port_requires_an_owned_loopback_listener_without_http_discovery() {
+        use std::net::TcpListener;
+
+        let profile = tempfile::tempdir().unwrap();
+        let port_file = profile.path().join("DevToolsActivePort");
+        let pid = i64::from(std::process::id());
+        let owned = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = owned.local_addr().unwrap().port();
+        let route = "/devtools/browser/owned";
+        std::fs::write(&port_file, format!("{port}\n{route}\n")).unwrap();
+
+        let endpoint = profile_port_endpoint(pid, profile.path()).unwrap().unwrap();
+        assert_eq!(endpoint.ws_url, format!("ws://127.0.0.1:{port}{route}"));
+        assert_eq!(endpoint.ownership.owner_pid, pid);
+
+        let non_loopback = TcpListener::bind(("0.0.0.0", 0)).unwrap();
+        let port = non_loopback.local_addr().unwrap().port();
+        std::fs::write(&port_file, format!("{port}\n{route}\n")).unwrap();
+        assert!(profile_port_endpoint(pid, profile.path())
+            .unwrap()
+            .is_none());
+    }
 
     #[test]
     fn default_user_data_dir_follows_the_browser_process_config_home() {
