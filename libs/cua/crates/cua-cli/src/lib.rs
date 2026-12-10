@@ -60,6 +60,10 @@ mod jobs_cmd;
 pub mod keyvault_cmd;
 mod mcp;
 mod member_cmd;
+#[cfg(target_os = "macos")]
+mod migrate_owner;
+#[cfg(windows)]
+mod myflip_hcs;
 mod network_cmd;
 pub mod onboard;
 mod persistent_cmd;
@@ -1331,6 +1335,10 @@ fn all_command_paths() -> Vec<String> {
             out.push(name.clone());
         }
         for sub in subs {
+            // This platform-specific updater command bypasses telemetry.
+            if name == "spaces" && sub.get_name() == "migrate-owner" {
+                continue;
+            }
             out.push(format!("{name}.{}", sub.get_name()));
         }
     }
@@ -1341,6 +1349,10 @@ fn all_command_paths() -> Vec<String> {
 /// Whether a command records a `cua_cli_command` event (not `cua telemetry`
 /// itself, and not the internal docs dump).
 fn records_telemetry(c: &Command) -> bool {
+    #[cfg(target_os = "macos")]
+    if matches!(c, Command::Spaces(host::SpacesCmd::MigrateOwner(_))) {
+        return false;
+    }
     // `cua auth keychain` is the Spaces app's own launch check: no usage
     // event, and never the first-run notice (the app shows its own).
     !matches!(
@@ -1383,6 +1395,10 @@ async fn run(cli: Cli, out: &mut dyn Write) -> Result<i32, CuaError> {
     }
     // Commands that need no SDK handle.
     match &cli.command {
+        #[cfg(target_os = "macos")]
+        Command::Spaces(host::SpacesCmd::MigrateOwner(args)) => {
+            return migrate_owner::run(args, out).await;
+        }
         Command::Experiments(cmd) => return experiments_cmd::run(cmd, json, out),
         Command::Images(cmd) => {
             return match cmd {
@@ -1792,6 +1808,11 @@ async fn run(cli: Cli, out: &mut dyn Write) -> Result<i32, CuaError> {
         Command::Jobs(a) => return jobs_cmd::jobs(a, json, out).await,
         Command::Computers => return runs::computers(json, out).await,
         Command::Host(cmd) => {
+            #[cfg(windows)]
+            let cmd = match cmd {
+                host::HostCmd::MyflipHcs { action } => return myflip_hcs::run(action).await,
+                other => other,
+            };
             let home = util::cua_home();
             // An uninstall turns off the Spaces this machine provides first
             // (each is on the relay as its own machine), best effort.
@@ -3150,6 +3171,14 @@ fn fallback_notice(n: &cua_spaces::mesh::FallbackNotice) {
 }
 
 pub fn main() {
+    #[cfg(windows)]
+    if let Some(result) = myflip_hcs::maybe_serve() {
+        if let Err(error) = result {
+            eprintln!("{error}");
+            std::process::exit(1);
+        }
+        return;
+    }
     // First, before any thread starts: the helper that forwards a VM's
     // ports into its network namespace joins it (cua_vmm::nsfwd).
     cua_vmm::nsfwd::run_if_asked();

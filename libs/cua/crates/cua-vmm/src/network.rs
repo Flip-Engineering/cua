@@ -1306,6 +1306,7 @@ pub fn network_support(kind: BackendKind, os: &str, placement: Placement) -> Net
                 | BackendKind::Container
                 | BackendKind::Managed
                 | BackendKind::Firecracker
+                | BackendKind::Hcs
                 | BackendKind::Containerization
                 | BackendKind::Vz => Refuse { why: WHY_PROVIDER },
             };
@@ -1323,6 +1324,12 @@ pub fn network_support(kind: BackendKind, os: &str, placement: Placement) -> Net
         },
         BackendKind::Firecracker => Refuse {
             why: WHY_FIRECRACKER_OS,
+        },
+        BackendKind::Hcs if os == "windows" => NoNetworkOnly {
+            why: "HCS guest NICs are currently disabled",
+        },
+        BackendKind::Hcs => Refuse {
+            why: "HCS runs on Windows only",
         },
         BackendKind::Qemu if linux => Enforced { point: NS_POINT },
         BackendKind::Qemu if mac || os == "windows" => Enforced {

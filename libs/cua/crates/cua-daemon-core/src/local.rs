@@ -290,6 +290,24 @@ pub async fn resolve_placement_for(
     creds: Option<&cua_image::RegistryCredentials>,
 ) -> Result<Resolved> {
     use cua_sandbox_core::placement::{Kind, Runtime};
+    if runtime.as_str() == "hcs" {
+        if !cfg!(windows)
+            || !matches!(kind, Kind::Auto | Kind::Vm)
+            || os_of(os) != GuestOs::Linux
+            || backend_prefix(image).is_some()
+            || !matches!(place(image, os)?.image, ImageSource::Oci { .. })
+        {
+            return Err(Error::InvalidArgument(
+                "HCS needs a Linux OCI image and kind=vm on Windows".into(),
+            ));
+        }
+        let mut resolved =
+            resolve_placement_inner(&format!("container:{}", image.trim()), os, creds, true)
+                .await?;
+        resolved.placement.backend = BackendKind::Hcs;
+        resolved.arch = Some(cua_vmm::Arch::X86_64);
+        return Ok(resolved);
+    }
     let prefixed = backend_prefix(image).is_some();
     if prefixed || (kind == Kind::Auto && *runtime == Runtime::Auto) {
         return resolve_placement_with(image, os, creds).await;
@@ -664,6 +682,7 @@ pub struct VmmLocal {
     qemu: Arc<QemuRuntime>,
     lume: Arc<LumeRuntime>,
     microvm: Arc<MicroVmRuntime>,
+    hcs: Option<Arc<dyn VmmRuntime>>,
     /// microVMs on a Mac (Apple's Containerization).
     apple: Arc<ContainerizationRuntime>,
     /// The warm pool, once [`VmmLocal::enable_pool`] turned it on (the
@@ -729,6 +748,15 @@ impl Default for VmmLocal {
 }
 
 impl VmmLocal {
+    /// Use only HCS in the dedicated My Flip service process.
+    #[cfg(windows)]
+    pub fn myflip_hcs(runtime: Arc<cua_vmm::microvm::hcs::HcsRuntime>) -> Self {
+        cua_sandbox_core::placement::enable_hcs_service();
+        let mut local = Self::default();
+        local.hcs = Some(runtime);
+        local
+    }
+
     /// Default backends (QEMU resolves containerDisks through the image
     /// cache).
     pub fn new(container_cfg: ContainerConfig) -> Self {
@@ -746,6 +774,7 @@ impl VmmLocal {
                 resolver: Some(cua_image::RootfsLayerResolver::shared()),
                 ..MicroVmConfig::default()
             })),
+            hcs: None,
             // Images come through the shared puller (the host's registry
             // credentials, mirrors and layer cache), then load into
             // Apple's store.
@@ -1303,6 +1332,10 @@ impl VmmLocal {
             );
             Ok(())
         };
+        if let Some(hcs) = &self.hcs {
+            add(BackendKind::Hcs, hcs.list().await)?;
+            return Ok(out);
+        }
         if let Some(rt) = self.container_if_up().await {
             add(BackendKind::Container, rt.list().await)?;
         }
@@ -1347,6 +1380,7 @@ impl VmmLocal {
             BackendKind::Qemu,
             BackendKind::Vz,
             BackendKind::Firecracker,
+            BackendKind::Hcs,
             BackendKind::Containerization,
             BackendKind::Lume,
         ]
@@ -1373,6 +1407,16 @@ impl VmmLocal {
         &self,
         kind: BackendKind,
     ) -> std::result::Result<Arc<dyn VmmRuntime>, VmmError> {
+        if let Some(hcs) = &self.hcs {
+            return if kind == BackendKind::Hcs {
+                Ok(hcs.clone())
+            } else {
+                Err(VmmError::Unsupported {
+                    backend: "hcs",
+                    op: "any other backend in the restricted service",
+                })
+            };
+        }
         Ok(match kind {
             BackendKind::Container => match self.engine().await? {
                 Engine::System(rt) => rt as Arc<dyn VmmRuntime>,
@@ -1383,6 +1427,12 @@ impl VmmLocal {
                 self.microvm.clone() as Arc<dyn VmmRuntime>
             }
             BackendKind::Containerization => self.apple.clone() as Arc<dyn VmmRuntime>,
+            BackendKind::Hcs => {
+                return Err(VmmError::missing(
+                    "the restricted My Flip provider",
+                    "configure the Windows My Flip HCS service",
+                ));
+            }
             _ => self.qemu.clone() as Arc<dyn VmmRuntime>,
         })
     }
@@ -1401,10 +1451,19 @@ impl VmmLocal {
         v
     }
 
+    fn active_backends(&self) -> Vec<BackendKind> {
+        if self.hcs.is_some() {
+            vec![BackendKind::Hcs]
+        } else {
+            Self::backends()
+        }
+    }
+
     /// The backend a persisted `runtime_type` names, if it names one.
     fn backend_of(runtime_type: &str) -> Option<BackendKind> {
         match runtime_type.trim().to_ascii_lowercase().as_str() {
             "qemu" => Some(BackendKind::Qemu),
+            "hcs" if cfg!(windows) => Some(BackendKind::Hcs),
             "lume" if cfg!(target_os = "macos") => Some(BackendKind::Lume),
             "firecracker" | "microvm" if cfg!(any(target_os = "linux", windows)) => {
                 Some(BackendKind::Firecracker)
@@ -1422,7 +1481,7 @@ impl VmmLocal {
     /// Asks every backend at once (a slow engine does not hold up the
     /// others), in [`Self::backends`] order.
     async fn owner(&self, name: &str) -> RuntimeResult<(BackendKind, Arc<dyn VmmRuntime>)> {
-        let asks = Self::backends().into_iter().map(|kind| async move {
+        let asks = self.active_backends().into_iter().map(|kind| async move {
             let rt = self.runtime(kind).await.ok()?;
             let status = rt.status(name).await.map(|_| ());
             Some((kind, status, rt))
@@ -2173,6 +2232,7 @@ fn wants_injection(
             BackendKind::Container
                 | BackendKind::Containerization
                 | BackendKind::Firecracker
+                | BackendKind::Hcs
                 | BackendKind::Vz
         )
         && image.is_some_and(|i| {
@@ -2243,6 +2303,12 @@ impl VmmLocal {
             .transpose()
             .map_err(RuntimeError::InvalidPlacement)?
             .unwrap_or_default();
+        if self.hcs.is_some() && runtime.as_str() != "hcs" {
+            return Err(RuntimeError::Unsupported {
+                backend: "hcs".into(),
+                op: "creating a Space without runtime=hcs in the restricted service".into(),
+            });
+        }
         let resolved = match forced {
             Some(r) => Ok(r),
             None => {
@@ -2394,6 +2460,7 @@ impl VmmLocal {
                 BackendKind::Container
                     | BackendKind::Containerization
                     | BackendKind::Firecracker
+                    | BackendKind::Hcs
                     | BackendKind::Vz
             );
         // An injected cua-spacesd runs whatever the command is.
@@ -2404,7 +2471,7 @@ impl VmmLocal {
             // waits for).
             if matches!(
                 p.backend,
-                BackendKind::Firecracker | BackendKind::Vz | BackendKind::Qemu
+                BackendKind::Firecracker | BackendKind::Hcs | BackendKind::Vz | BackendKind::Qemu
             ) {
                 s = s.probe(cua_vmm::Probe::tcp(cua_image::resolve::SPACESD_PORT));
             }
@@ -2416,7 +2483,10 @@ impl VmmLocal {
             // gVisor creates at once, 4 of 64 QEMU VMs). A microVM is
             // dialed at its own address, with no forward in between; probing
             // it before its network is up cost every start about a second.
-            if matches!(p.backend, BackendKind::Container | BackendKind::Qemu) {
+            if matches!(
+                p.backend,
+                BackendKind::Container | BackendKind::Hcs | BackendKind::Qemu
+            ) {
                 s = s.probe(cua_vmm::Probe::http(
                     cua_image::resolve::SPACESD_PORT,
                     cua_proto::metadata::HEALTH_PATH,
@@ -2864,7 +2934,7 @@ impl LocalRuntime for VmmLocal {
         match runtime_type.trim().to_ascii_lowercase().as_str() {
             // The VM stops (its memory goes back to the machine) and boots
             // again from its disk.
-            "lume" | "containerization" | "qemu" => Some(PowerControl::Stop),
+            "lume" | "containerization" | "qemu" | "hcs" => Some(PowerControl::Stop),
             // A QEMU microVM (Windows) has no snapshots: turning it off powers it down.
             "firecracker" if cfg!(windows) => Some(PowerControl::Stop),
             "gvisor" | "runsc" | "runc" | "container" | "docker" if managed::in_use() => {
@@ -3026,6 +3096,9 @@ impl LocalRuntime for VmmLocal {
     async fn list(&self) -> RuntimeResult<Vec<LocalSummary>> {
         let mut out = Vec::new();
         let mut kinds = vec![BackendKind::Container, BackendKind::Qemu];
+        if self.hcs.is_some() {
+            kinds = vec![BackendKind::Hcs];
+        }
         if cfg!(target_os = "linux") {
             kinds.push(BackendKind::Firecracker);
         }
@@ -3112,7 +3185,7 @@ impl LocalRuntime for VmmLocal {
             // reachable and said so.
             None => {
                 let mut unreachable = None;
-                for kind in Self::backends() {
+                for kind in self.active_backends() {
                     let rt = match self.runtime(kind).await {
                         Ok(rt) => rt,
                         Err(e) => {

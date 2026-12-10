@@ -1002,6 +1002,87 @@
       "runtime": "lume"
     },
     {
+      "backend": "hcs",
+      "capabilities": {
+        "archs": [
+          "x86_64"
+        ],
+        "checkpoint": false,
+        "claim": false,
+        "fork": false,
+        "guests": [
+          "linux"
+        ],
+        "kvm": false,
+        "nested_virt": false,
+        "pause": false,
+        "prepare": false
+      },
+      "guest": "linux",
+      "hosts": [
+        {
+          "cases": [
+            {
+              "case": "ready",
+              "expect": "refused",
+              "why": "not applicable to this guest"
+            },
+            {
+              "case": "policy",
+              "expect": "refused",
+              "why": "HCS guest NICs are currently disabled"
+            },
+            {
+              "case": "dns",
+              "expect": "refused",
+              "why": "not applicable to this guest"
+            },
+            {
+              "case": "download",
+              "expect": "refused",
+              "why": "not applicable to this guest"
+            },
+            {
+              "case": "registry",
+              "expect": "refused",
+              "why": "not applicable to this guest"
+            },
+            {
+              "case": "children",
+              "expect": "refused",
+              "why": "not applicable to this guest"
+            },
+            {
+              "case": "agent",
+              "expect": "refused",
+              "why": "not applicable to this guest"
+            },
+            {
+              "case": "lifecycle",
+              "expect": "refused",
+              "why": "not applicable to this guest"
+            },
+            {
+              "case": "warm",
+              "expect": "refused",
+              "why": "not applicable to this guest"
+            },
+            {
+              "case": "teardown",
+              "expect": "refused",
+              "why": "not applicable to this guest"
+            }
+          ],
+          "os": "windows"
+        }
+      ],
+      "id": "hcs-microvm",
+      "kind": "microvm",
+      "needs": "a Windows x86-64 host with Virtual Machine Platform and the My Flip HCS provider",
+      "not_runnable": "the My Flip HCS provider needs enforced internet-only networking",
+      "runtime": "hcs"
+    },
+    {
       "backend": "qemu-docker",
       "capabilities": {
         "archs": [],

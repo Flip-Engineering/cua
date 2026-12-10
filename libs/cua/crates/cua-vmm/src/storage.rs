@@ -69,6 +69,15 @@ pub fn lume_dir() -> PathBuf {
 
 /// [`lume_dir`] for `channel`.
 pub fn lume_dir_for(channel: CuaChannel) -> PathBuf {
+    #[cfg(feature = "lume")]
+    {
+        let root = crate::lume::root_in(&host::cua_home());
+        match crate::lume::private_store::Store::read(&root) {
+            Ok(Some(store)) => return store.vm_dir(),
+            Err(_) => return root.join("vms"),
+            Ok(None) => {}
+        }
+    }
     let home = host::home_dir();
     let yaml = std::fs::read_to_string(home.join(".config/lume/config.yaml")).ok();
     lume_dir_with(channel, &home, lume_home_env().as_deref(), yaml.as_deref())

@@ -30,6 +30,9 @@ enum Link {
     Vsock(PathBuf),
     /// A loopback TCP port, and the key the init asks for.
     Tcp { addr: String, key: String },
+    /// Hyper-V routes the Linux guest's vsock port to this HCS VM GUID.
+    #[cfg(windows)]
+    HyperV(String),
 }
 
 /// The guest init of one VM.
@@ -56,10 +59,20 @@ impl Agent {
         }
     }
 
+    /// The init of an HCS VM whose RuntimeId names its Hyper-V socket.
+    #[cfg(windows)]
+    pub fn hyperv(runtime_id: String) -> Self {
+        Self {
+            link: Link::HyperV(runtime_id),
+        }
+    }
+
     pub fn path(&self) -> &Path {
         match &self.link {
             Link::Vsock(p) => p,
             Link::Tcp { .. } => Path::new(""),
+            #[cfg(windows)]
+            Link::HyperV(_) => Path::new(""),
         }
     }
 
@@ -90,6 +103,11 @@ impl Agent {
                 s.set_nodelay(true).ok();
                 s.write_all(format!("AUTH {key}\n").as_bytes()).await?;
                 Ok(BufReader::new(Box::new(s)))
+            }
+            #[cfg(windows)]
+            Link::HyperV(runtime_id) => {
+                let stream = super::hvsock::connect(runtime_id, cua_microvm_init::PORT).await?;
+                Ok(BufReader::new(Box::new(stream)))
             }
         }
     }
@@ -134,6 +152,8 @@ impl Agent {
         let attempt = match self.link {
             Link::Tcp { .. } => Duration::from_millis(250),
             Link::Vsock(_) => Duration::from_secs(2),
+            #[cfg(windows)]
+            Link::HyperV(_) => Duration::from_secs(2),
         };
         loop {
             let last = match self.request(&Request::Ping, attempt).await {
@@ -161,6 +181,26 @@ impl Agent {
             .await?
             .listening
             .unwrap_or(false))
+    }
+
+    /// Carry a host loopback connection to a port on the guest's loopback.
+    #[cfg(windows)]
+    pub(super) async fn forward(&self, port: u16, mut tcp: tokio::net::TcpStream) -> Result<()> {
+        let mut guest = tokio::time::timeout(Duration::from_secs(5), async {
+            let mut guest = self.connect().await?;
+            Self::send(&mut guest, &Request::Forward { port }).await?;
+            let mut line = String::new();
+            guest.read_line(&mut line).await?;
+            let reply: Reply = serde_json::from_str(line.trim())?;
+            if !reply.ok {
+                return Err(VmmError::other(reply.error.unwrap_or_default()));
+            }
+            Ok::<_, VmmError>(guest)
+        })
+        .await
+        .map_err(|_| VmmError::other("the guest did not accept the forwarded port"))??;
+        tokio::io::copy_bidirectional(&mut tcp, &mut guest).await?;
+        Ok(())
     }
 
     /// Runs `req`, forwarding output to `sink`; returns the exit code.

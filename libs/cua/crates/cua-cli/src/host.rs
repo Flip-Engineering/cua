@@ -41,6 +41,13 @@ impl HostShare {
 
 #[derive(Subcommand, Debug)]
 pub enum HostCmd {
+    /// Set up or undo the dedicated My Flip Hyper-V provider.
+    #[cfg(windows)]
+    #[command(name = "myflip-hcs", hide = true)]
+    MyflipHcs {
+        #[command(subcommand)]
+        action: crate::myflip_hcs::Action,
+    },
     /// Set this computer up for unattended access: install cua-spacesd as
     /// a service that joins the cua.ai relay as your account (default) or
     /// serves on a direct ip:port. By default it
@@ -345,6 +352,10 @@ pub enum MachinesCmd {
 
 #[derive(Subcommand, Debug)]
 pub enum SpacesCmd {
+    /// Move My Flip's existing macOS Spaces to its private provider.
+    #[cfg(target_os = "macos")]
+    #[command(hide = true)]
+    MigrateOwner(crate::migrate_owner::Args),
     /// Registered Spaces and your computers on the relay.
     #[command(
         visible_alias = "list",
@@ -950,6 +961,8 @@ impl SpacesCmd {
     /// a new command has to pick a route here.
     pub(crate) fn runs_through_sdk(&self) -> bool {
         match self {
+            #[cfg(target_os = "macos")]
+            Self::MigrateOwner(_) => false,
             Self::Ls { .. } | Self::Default { .. } => false,
             Self::Add { .. }
             | Self::Create { .. }
@@ -2021,6 +2034,12 @@ pub async fn run_spaces_sdk(
                 "`cua spaces default` runs against the relay directly".into(),
             ));
         }
+        #[cfg(target_os = "macos")]
+        SpacesCmd::MigrateOwner(_) => {
+            return Err(CuaError::Internal(
+                "`cua spaces migrate-owner` runs on the host".into(),
+            ));
+        }
     }
     Ok(0)
 }
@@ -2964,6 +2983,8 @@ pub async fn run_host_to(
         host = host.with_service_manager(m);
     }
     match cmd {
+        #[cfg(windows)]
+        HostCmd::MyflipHcs { action } => return crate::myflip_hcs::run(action).await,
         HostCmd::Setup {
             relay,
             pair,

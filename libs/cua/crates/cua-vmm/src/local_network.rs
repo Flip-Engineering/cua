@@ -336,6 +336,12 @@ fn subnet_host(ip: u32, mask: u32) -> Option<String> {
 /// The `lume serve` this host's runtimes talk to: `$LUME_API`, else the
 /// default of this process's channel (Stable's `:7777`, Local's `:7787`).
 pub fn lume_base() -> String {
+    #[cfg(feature = "lume")]
+    match crate::lume::private_store::Store::read(&crate::lume::root_in(&crate::host::cua_home())) {
+        Ok(Some(store)) => return store.url(),
+        Err(_) => return "http://127.0.0.1:0".into(),
+        Ok(None) => {}
+    }
     lume_base_with(
         cua_home::channel::CuaChannel::current(),
         std::env::var("LUME_API").ok().as_deref(),

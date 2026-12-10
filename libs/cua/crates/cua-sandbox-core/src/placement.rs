@@ -527,6 +527,16 @@ pub fn local_capabilities_with(
 
 /// The `local` capabilities of the runtimes built into cua.
 pub fn builtin_local_capabilities() -> Capabilities {
+    if HCS_SERVICE.load(std::sync::atomic::Ordering::Acquire) {
+        return Capabilities {
+            name: "local".into(),
+            description: "the restricted My Flip Hyper-V provider".into(),
+            kinds: vec![KindSupport {
+                kind: Kind::Vm,
+                runtimes: vec![Runtime::Other("hcs".into())],
+            }],
+        };
+    }
     Capabilities {
         name: "local".into(),
         description: "this computer: a container (gVisor or runc), a VM (QEMU or Lume) or a \
@@ -549,6 +559,14 @@ pub fn builtin_local_capabilities() -> Capabilities {
             },
         ],
     }
+}
+
+static HCS_SERVICE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Set only in the dedicated My Flip service process, before it accepts work.
+#[cfg(windows)]
+pub fn enable_hcs_service() {
+    HCS_SERVICE.store(true, std::sync::atomic::Ordering::Release);
 }
 
 /// The built-in `cloud` capabilities.
