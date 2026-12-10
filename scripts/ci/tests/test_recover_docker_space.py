@@ -90,6 +90,16 @@ class RecoveryTests(unittest.TestCase):
             recovery.choose_runtime({"runc": {}}, "1")
         self.assertEqual(recovery.choose_runtime({"runc": {}}, ""), "runc")
 
+    def test_recovered_guest_gets_the_same_mount_capability_as_a_new_gvisor_guest(self):
+        source = {"Config": {"Labels": {}}, "HostConfig": {"CapAdd": None, "CapDrop": ["MKNOD"]}}
+        network = {"name": "cua-t-test", "mac": "02:00:00:00:00:01"}
+        for selected, capabilities in (("runsc", ["SYS_ADMIN"]), ("runc", None)):
+            with self.subTest(runtime=selected):
+                _, host = recovery.expected_config(source, {**network, "runtime": selected}, {})
+                self.assertEqual(host["CapAdd"], capabilities)
+                self.assertEqual(host["CapDrop"], ["MKNOD", "NET_RAW"])
+        self.assertIsNone(source["HostConfig"]["CapAdd"])
+
     def test_a_failed_second_rename_restores_the_original_name(self):
         engine = Names()
         state = {"source": "original", "candidate": "new", "stage": "stage", "backup": "saved", "verified": {"n": 7}}
