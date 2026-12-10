@@ -82,8 +82,9 @@ else
 fi
 
 if [ "${CUA_WORK_INPUT:-}" = 1 ]; then
-    # This launcher still has the driver's ambient CAP_SETUID. Take the desktop
-    # values from the VM's root-owned configuration and fixed session paths.
+    # This launcher still has the driver's ambient CAP_SETUID, CAP_SETGID and
+    # CAP_KILL. Take the desktop values from the VM's root-owned configuration
+    # and fixed session paths.
     runtime="${CUA_DESKTOP_RUNTIME_DIR:-/run/cua-desktop}"
     export DISPLAY="${CUA_DISPLAY:-:1}"
     export XDG_RUNTIME_DIR="$runtime"

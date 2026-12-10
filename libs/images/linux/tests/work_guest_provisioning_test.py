@@ -58,6 +58,30 @@ class GuestPrivilegeTest(unittest.TestCase):
             self.assertNotEqual(result.returncode, 0)
 
 
+class DriverUnitTest(unittest.TestCase):
+    def service(self):
+        settings = {}
+        for line in (PROVISIONING / "cua-spacesd.conf").read_text().splitlines():
+            if line and not line.startswith(("#", "[")):
+                key, _, value = line.partition("=")
+                settings.setdefault(key, []).append(value)
+        return settings
+
+    def test_driver_can_start_a_command_as_root(self):
+        # cua-spacesd switches a child to another user itself when it holds CAP_SETUID and
+        # CAP_SETGID (process.run_as), and signals it with CAP_KILL.
+        ambient = self.service()["AmbientCapabilities"]
+        self.assertEqual(ambient[0], "")
+        self.assertEqual(set(ambient[-1].split()), {"CAP_SETUID", "CAP_SETGID", "CAP_KILL"})
+
+    def test_a_command_switched_to_root_keeps_roots_capabilities(self):
+        # A bounding set or no_new_privs on the driver's unit would clamp the capabilities of
+        # every command it starts, so a command switched to root would hold almost none.
+        settings = self.service()
+        self.assertNotIn("CapabilityBoundingSet", settings)
+        self.assertNotIn("NoNewPrivileges", settings)
+
+
 class DriverStartupTest(unittest.TestCase):
     def test_capability_bearing_launcher_reads_only_root_configured_desktop_settings(self):
         with tempfile.TemporaryDirectory() as directory:
