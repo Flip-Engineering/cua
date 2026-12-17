@@ -1397,6 +1397,8 @@ impl Runtime for ContainerRuntime {
                             .and_then(|c| c.labels.clone())
                             .unwrap_or_default();
                         boxed(|| self.create(&spec.name, &img, spec, labels, None, None)).await?;
+                    } else {
+                        self.restore_tree_endpoint(&spec.name, &i).await?;
                     }
                     self.start_policed(&spec.name).await?;
                 }
@@ -1631,6 +1633,7 @@ impl Runtime for ContainerRuntime {
                      (`cua sandbox cp`) and delete it"
                 )));
             }
+            self.restore_tree_endpoint(name, &before).await?;
             self.start_policed(name).await?;
             for sc in self.sidecar_names(name).await? {
                 let _ = self.docker.start_container(&sc, None).await;
