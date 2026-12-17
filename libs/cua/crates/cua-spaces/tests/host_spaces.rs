@@ -3185,3 +3185,75 @@ async fn a_host_that_predates_sizes_gives_none() {
         .await;
     assert!(r.spaces.is_empty(), "{:?}", r.spaces);
 }
+
+/// A routed desktop keeps its identity and forwarding port across an engine restart.
+#[tokio::test]
+async fn routed_inventory_survives_a_runtime_reporting_no_containers() {
+    let f = fixture(HostProfile::Spare).await;
+    let local = HostCaller::local();
+    for _ in 0..2 {
+        f.server
+            .create(
+                &local,
+                pb::CreateHostSpaceRequest {
+                    image: "linux".into(),
+                    routed: true,
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+    }
+    let saved = provided::load_provided(&f.host_dir()).unwrap();
+    let running = std::mem::take(&mut *f.rt.running.lock().unwrap());
+    assert_eq!(running.len(), 2);
+    let during = f.server.get(&local).await.unwrap();
+    assert_eq!(during.spaces.len(), 2);
+    *f.rt.running.lock().unwrap() = running;
+    let after = f.server.get(&local).await.unwrap();
+    for s in &saved {
+        assert!(
+            after.spaces.iter().any(
+                |r| r.local_space == s.local_space && r.direct_port == u32::from(s.direct_port)
+            )
+        );
+    }
+    assert!(saved == provided::load_provided(&f.host_dir()).unwrap());
+    assert!(!f.audit().iter().any(|(action, _, _)| action == "delete"));
+}
+
+#[tokio::test]
+async fn routed_inventory_survives_unreadable_state_until_explicit_delete() {
+    let f = fixture(HostProfile::Spare).await;
+    let local = HostCaller::local();
+    let s = f
+        .server
+        .create(
+            &local,
+            pb::CreateHostSpaceRequest {
+                image: "linux".into(),
+                routed: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let name = s.local_space.strip_prefix("local:").unwrap();
+    let path = f
+        .spaces
+        .sandboxes()
+        .state()
+        .dir()
+        .join(format!("{name}.json"));
+    let state = std::fs::read(&path).unwrap();
+    std::fs::write(&path, b"{").unwrap();
+    f.server.node_status().await.unwrap();
+    std::fs::write(&path, state).unwrap();
+    let after = f.server.get(&local).await.unwrap();
+    assert_eq!(after.spaces.len(), 1);
+    assert_eq!(after.spaces[0].local_space, s.local_space);
+    assert_eq!(after.spaces[0].direct_port, s.direct_port);
+    f.server.delete(&local, &s.local_space).await.unwrap();
+    assert!(f.server.get(&local).await.unwrap().spaces.is_empty());
+    assert!(provided::load_provided(&f.host_dir()).unwrap().is_empty());
+}

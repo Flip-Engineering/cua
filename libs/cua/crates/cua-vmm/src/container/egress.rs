@@ -454,7 +454,125 @@ pub(crate) fn guest_servers(
 /// The engine-host script that feeds `$1` to `nft -f -`.
 const APPLY: &str = r#"printf '%s' "$1" | nft -f -"#;
 
+fn network_references(
+    all: Vec<bollard::models::ContainerSummary>,
+) -> std::collections::HashSet<String> {
+    let mut used = std::collections::HashSet::new();
+    for c in all {
+        if let Some(mode) = c.host_config.and_then(|h| h.network_mode) {
+            used.insert(mode);
+        }
+        if let Some(nets) = c.network_settings.and_then(|s| s.networks) {
+            used.extend(nets.into_keys());
+        }
+    }
+    used
+}
+
 impl ContainerRuntime {
+    /// Docker drops stopped endpoints from network inspect, but the stopped
+    /// container still refers to its network by ID. Include those references
+    /// before reclaiming a bridge. An incomplete inventory cannot prove it free.
+    async fn referenced_networks(&self) -> Result<std::collections::HashSet<String>> {
+        let all = self
+            .docker
+            .list_containers(Some(bollard::query_parameters::ListContainersOptions {
+                all: true,
+                ..Default::default()
+            }))
+            .await
+            .map_err(engine_err)?;
+        Ok(network_references(all))
+    }
+
+    /// After bridge loss the endpoint still names the old ID. Rebind the
+    /// stopped container to the same Cua tree before installing its policy.
+    pub(crate) async fn restore_tree_endpoint(
+        &self,
+        name: &str,
+        before: &bollard::models::ContainerInspectResponse,
+    ) -> Result<()> {
+        if !secure() {
+            return Ok(());
+        }
+        let home = super::home_tag();
+        let tree = tree_of(name);
+        let net = tree_network(&home, &tree);
+        let Some(ep) = before
+            .network_settings
+            .as_ref()
+            .and_then(|s| s.networks.as_ref())
+            .filter(|nets| nets.len() == 1)
+            .and_then(|nets| nets.get(&net))
+        else {
+            return Ok(());
+        };
+        let Some(old) = ep.network_id.as_deref().filter(|id| !id.is_empty()) else {
+            return Ok(());
+        };
+        let network = match self.docker.inspect_network(&net, None).await {
+            Ok(n) if n.id.as_deref() == Some(old) => return Ok(()),
+            Ok(n) => n,
+            Err(e) if super::is_not_found(&e) => {
+                self.ensure_tree_network(name).await?;
+                self.docker
+                    .inspect_network(&net, None)
+                    .await
+                    .map_err(engine_err)?
+            }
+            Err(e) => return Err(engine_err(e)),
+        };
+        let labels = network.labels.as_ref();
+        if network.driver.as_deref() != Some("bridge")
+            || labels.and_then(|l| l.get(super::LABEL_HOME)) != Some(&home)
+            || labels.and_then(|l| l.get(LABEL_TREE)) != Some(&tree)
+        {
+            return Err(VmmError::invalid(format!(
+                "unexpected bridge for {name}'s tree"
+            )));
+        }
+        let id = network
+            .id
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| VmmError::invalid("missing tree network ID"))?;
+        let container = before
+            .id
+            .clone()
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| VmmError::invalid("missing container ID"))?;
+        let labels = before.config.as_ref().and_then(|c| c.labels.as_ref());
+        let mac = labels
+            .and_then(|l| l.get(LABEL_MAC))
+            .and_then(|m| egress::normalize_mac(m))
+            .ok_or_else(|| VmmError::invalid("missing tree MAC address"))?;
+        if labels.and_then(|l| l.get(super::LABEL_HOME)) != Some(&home)
+            || labels
+                .and_then(|l| l.get(super::LABEL_MANAGED))
+                .map(String::as_str)
+                != Some("true")
+        {
+            return Err(VmmError::invalid("unexpected owner for stopped container"));
+        }
+        self.docker
+            .connect_network(
+                &id,
+                bollard::models::NetworkConnectRequest {
+                    container,
+                    endpoint_config: Some(bollard::models::EndpointSettings {
+                        mac_address: Some(mac),
+                        aliases: ep.aliases.clone(),
+                        ipam_config: ep.ipam_config.clone(),
+                        driver_opts: ep.driver_opts.clone(),
+                        links: ep.links.clone(),
+                        gw_priority: ep.gw_priority,
+                        ..Default::default()
+                    }),
+                },
+            )
+            .await
+            .map_err(engine_err)
+    }
+
     /// Runs `script` with `args` as root in the engine host's own network
     /// namespace (the helper's chroot, then `nsenter` into pid 1's).
     async fn engine_sh(&self, script: &str, args: &[&str]) -> Result<super::snapshot::HelperOut> {
@@ -634,9 +752,15 @@ impl ContainerRuntime {
             }))
             .await
             .unwrap_or_default();
+        if listed.is_empty() {
+            return 0;
+        }
+        let Ok(used) = self.referenced_networks().await else {
+            return 0;
+        };
         let mut removed = 0;
         for name in listed.into_iter().filter_map(|n| n.name) {
-            if !name.starts_with(TREE_NETWORK_PREFIX) {
+            if !name.starts_with(TREE_NETWORK_PREFIX) || used.contains(&name) {
                 continue;
             }
             let Ok(n) = self.docker.inspect_network(&name, None).await else {
@@ -661,6 +785,10 @@ impl ContainerRuntime {
             return;
         };
         if n.containers.as_ref().is_none_or(|c| c.is_empty())
+            && self
+                .referenced_networks()
+                .await
+                .is_ok_and(|used| !used.contains(&net))
             && let Err(e) = self.docker.remove_network(&net).await
         {
             tracing::debug!(network = %net, error = %e, "could not remove an empty tree network");
@@ -1233,6 +1361,20 @@ pub(crate) fn resolv_conf_for(resolvers: &[IpAddr]) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn stopped_containers_keep_their_networks_even_without_active_endpoints() {
+        let inventory = serde_json::from_str(
+            r#"[
+          {"State":"exited","HostConfig":{"NetworkMode":"cua-t-a"}},
+          {"State":"created","NetworkSettings":{"Networks":{"cua-t-b":{"NetworkID":"old"}}}}
+        ]"#,
+        )
+        .unwrap();
+        let used = network_references(inventory);
+        assert!(used.contains("cua-t-a"));
+        assert!(used.contains("cua-t-b"));
+        assert!(!used.contains("cua-t-free"));
+    }
 
     #[test]
     fn a_gvisor_container_is_given_the_engine_hosts_resolvers() {

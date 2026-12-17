@@ -802,7 +802,10 @@ impl HostSpacesServer {
         let Ok(all) = provided::load_provided(&self.host_dir()) else {
             return;
         };
-        for s in all {
+        // A routed guest is addressed by its saved port. A missing state file or
+        // an engine still loading containers cannot revoke that route. The host
+        // and local delete operations remove it when the guest is deleted.
+        for s in all.into_iter().filter(|s| !s.routed) {
             let Some(name) = s.local_space.strip_prefix("local:") else {
                 continue;
             };
@@ -1393,7 +1396,10 @@ impl HostSpacesServer {
         let Ok(all) = provided::load_provided(&self.host_dir()) else {
             return;
         };
-        for record in all {
+        // A routed guest is addressed by its saved port. A missing state file or
+        // an engine still loading containers cannot revoke that route. The host
+        // and local delete operations remove it when the guest is deleted.
+        for record in all.into_iter().filter(|s| !s.routed) {
             let Ok(SpaceId::Local { name }) = SpaceId::parse(&record.local_space) else {
                 continue;
             };
