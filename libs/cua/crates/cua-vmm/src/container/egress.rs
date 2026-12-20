@@ -46,13 +46,14 @@
 //! before this has no such mount: its `resolv.conf` is written through an
 //! exec once it runs.
 
+use std::collections::HashSet;
 use std::net::Ipv4Addr;
 use std::path::PathBuf;
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
-use super::{ContainerRuntime, engine_err};
+use super::{ContainerRuntime, engine_err, is_not_found};
 use crate::egress::{self, BridgePort, EgressPolicy, EngineTarget, Net};
 use crate::error::{Result, VmmError};
 use crate::host;
@@ -231,7 +232,7 @@ pub fn tree_alias(name: &str, tree: &str) -> String {
     crate::tree::member_name(name, tree)
 }
 
-/// Tree networks this process made lately, by name: one in flight has no container yet and must not be pruned.
+/// Tree networks this process acquired lately, by name: one in flight may have no container yet.
 fn made_lately() -> &'static std::sync::Mutex<std::collections::HashMap<String, std::time::Instant>>
 {
     static M: std::sync::OnceLock<
@@ -301,6 +302,91 @@ pub(crate) fn must_recreate(
 ) -> bool {
     let wrong_network = expected_network.is_some_and(|n| networks != [n.to_string()]);
     labelled_mac.is_none() || labelled_mac != configured_mac || !raw_dropped || wrong_network
+}
+
+/// Docker's network inspect lists live endpoints. The container inventory
+/// also preserves the configured networks of stopped and never-started guests.
+fn network_references(containers: Vec<bollard::models::ContainerSummary>) -> HashSet<String> {
+    let mut references = HashSet::new();
+    for container in containers {
+        if let Some(mode) = container.host_config.and_then(|config| config.network_mode) {
+            references.insert(mode);
+        }
+        if let Some(networks) = container
+            .network_settings
+            .and_then(|settings| settings.networks)
+        {
+            for (name, endpoint) in networks {
+                references.insert(name);
+                references.extend(endpoint.network_id);
+            }
+        }
+    }
+    references
+}
+
+fn unused_network_id<'a>(
+    network: &'a bollard::models::NetworkInspect,
+    references: &HashSet<String>,
+) -> Option<&'a str> {
+    let name = network.name.as_deref()?;
+    let id = network.id.as_deref()?;
+    (network
+        .containers
+        .as_ref()
+        .is_none_or(|endpoints| endpoints.is_empty())
+        && !references.contains(name)
+        && !references.contains(id))
+    .then_some(id)
+}
+
+#[cfg(test)]
+mod tree_network_tests {
+    use super::*;
+    use bollard::models::{
+        ContainerSummary, ContainerSummaryHostConfig, ContainerSummaryNetworkSettings,
+        ContainerSummaryStateEnum, EndpointSettings, NetworkInspect,
+    };
+
+    #[test]
+    fn stopped_container_references_keep_the_bridge_allocated() {
+        let network = NetworkInspect {
+            name: Some("tree-name".into()),
+            id: Some("current-id".into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            unused_network_id(&network, &HashSet::new()),
+            Some("current-id")
+        );
+        let references = network_references(vec![ContainerSummary {
+            state: Some(ContainerSummaryStateEnum::EXITED),
+            network_settings: Some(ContainerSummaryNetworkSettings {
+                networks: Some(
+                    [(
+                        "tree-name".into(),
+                        EndpointSettings {
+                            network_id: Some("old-id".into()),
+                            ..Default::default()
+                        },
+                    )]
+                    .into(),
+                ),
+            }),
+            ..Default::default()
+        }]);
+        assert_eq!(unused_network_id(&network, &references), None);
+
+        let references = network_references(vec![ContainerSummary {
+            state: Some(ContainerSummaryStateEnum::CREATED),
+            host_config: Some(ContainerSummaryHostConfig {
+                network_mode: Some("current-id".into()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }]);
+        assert_eq!(unused_network_id(&network, &references), None);
+    }
 }
 
 /// The engine host's facts from [`PROBE`]'s output (`dns=`, `addr=`,
@@ -571,8 +657,11 @@ impl ContainerRuntime {
     pub(crate) async fn ensure_tree_network(&self, name: &str) -> Result<String> {
         let tree = tree_of(name);
         let net = tree_network(&super::home_tag(), &tree);
-        if self.docker.inspect_network(&net, None).await.is_ok() {
-            return Ok(net);
+        note_made(&net);
+        match self.docker.inspect_network(&net, None).await {
+            Ok(_) => return Ok(net),
+            Err(e) if is_not_found(&e) => {}
+            Err(e) => return Err(engine_err(e)),
         }
         // A new tree takes an address pool: give back those of trees nobody is on first.
         let freed = self.prune_empty_tree_networks().await;
@@ -602,10 +691,7 @@ impl ContainerRuntime {
             ..Default::default()
         };
         match self.docker.create_network(req).await {
-            Ok(_) => {
-                note_made(&net);
-                Ok(net)
-            }
+            Ok(_) => Ok(net),
             // Another start made it first.
             Err(e) => match self.docker.inspect_network(&net, None).await {
                 Ok(_) => Ok(net),
@@ -616,7 +702,7 @@ impl ContainerRuntime {
         }
     }
 
-    /// Removes every tree network of this home that no container is on. A container can be removed on paths that never
+    /// Removes every tree network of this home that no container references. A container can be removed on paths that never
     /// reach [`Self::unpolice`] (a warm-pool member, a failed start, a delete after a crash), and each tree holds an address
     /// pool of the engine's few: 26 leaked ones made the next "create two child Spaces" fail with "all predefined address
     /// pools have been fully subnetted". Run before a new tree network is made.
@@ -634,37 +720,61 @@ impl ContainerRuntime {
             }))
             .await
             .unwrap_or_default();
+        if listed.is_empty() {
+            return 0;
+        }
+        let Ok(references) = self.configured_networks().await else {
+            return 0;
+        };
         let mut removed = 0;
-        for name in listed.into_iter().filter_map(|n| n.name) {
+        for network in listed {
+            let (Some(name), Some(id)) = (network.name, network.id) else {
+                continue;
+            };
             if !name.starts_with(TREE_NETWORK_PREFIX) {
                 continue;
             }
-            let Ok(n) = self.docker.inspect_network(&name, None).await else {
+            let Ok(n) = self.docker.inspect_network(&id, None).await else {
                 continue;
             };
-            // A network this process just made for a start in flight has no container yet: leave it.
-            if recently_made(&name) || n.containers.as_ref().is_some_and(|c| !c.is_empty()) {
+            // A network reserved for a start in flight may have no container yet.
+            if recently_made(&name) {
                 continue;
             }
-            if self.docker.remove_network(&name).await.is_ok() {
+            if let Some(id) = unused_network_id(&n, &references)
+                && self.docker.remove_network(id).await.is_ok()
+            {
                 removed += 1;
             }
         }
         removed
     }
 
-    /// Removes the Docker network of tree `tree` once no container is on
-    /// it (its last member was deleted).
+    /// Removes the Docker network of tree `tree` once its last reference is gone.
     pub(crate) async fn drop_tree_network_if_empty(&self, tree: &str) {
         let net = tree_network(&super::home_tag(), tree);
         let Ok(n) = self.docker.inspect_network(&net, None).await else {
             return;
         };
-        if n.containers.as_ref().is_none_or(|c| c.is_empty())
-            && let Err(e) = self.docker.remove_network(&net).await
+        let Ok(references) = self.configured_networks().await else {
+            return;
+        };
+        if let Some(id) = unused_network_id(&n, &references)
+            && let Err(e) = self.docker.remove_network(id).await
         {
             tracing::debug!(network = %net, error = %e, "could not remove an empty tree network");
         }
+    }
+
+    async fn configured_networks(&self) -> Result<HashSet<String>> {
+        self.docker
+            .list_containers(Some(bollard::query_parameters::ListContainersOptions {
+                all: true,
+                ..Default::default()
+            }))
+            .await
+            .map(network_references)
+            .map_err(engine_err)
     }
 
     /// The `NetworkingConfig` that gives a new container `name` its own MAC
@@ -1107,11 +1217,109 @@ impl ContainerRuntime {
         )
     }
 
+    /// Repair a stopped secure container's existing tree attachment. Docker
+    /// persists the old network ID even after a bridge with the same name is
+    /// recreated. Reconnecting the stopped container fixes that reference
+    /// without replacing its writable layer or changing its policy.
+    async fn repair_stopped_tree_network(&self, name: &str) -> Result<()> {
+        let i = self
+            .inspect(name)
+            .await?
+            .ok_or_else(|| VmmError::NotFound(name.into()))?;
+        if Self::status_from(&i) != crate::Status::Stopped || self.needs_recreate(name, &i) {
+            return Ok(());
+        }
+        let tree = tree_of(name);
+        let network = self.ensure_tree_network(name).await?;
+        let current = self
+            .docker
+            .inspect_network(&network, None)
+            .await
+            .map_err(engine_err)?;
+        let (Some(network_id), Some(container_id)) = (current.id.as_deref(), i.id.as_deref())
+        else {
+            return Err(VmmError::other(
+                "Docker did not report the tree network and container IDs",
+            ));
+        };
+        let endpoint = i
+            .network_settings
+            .as_ref()
+            .and_then(|settings| settings.networks.as_ref())
+            .and_then(|networks| networks.get(&network))
+            .ok_or_else(|| VmmError::other("Docker did not report the secure tree attachment"))?;
+        if !endpoint
+            .network_id
+            .as_deref()
+            .is_some_and(|id| !id.is_empty() && id != network_id)
+        {
+            return Ok(());
+        }
+        let home = super::home_tag();
+        if current.driver.as_deref() != Some("bridge")
+            || !current.labels.as_ref().is_some_and(|labels| {
+                labels.get(LABEL_TREE) == Some(&tree) && labels.get("ai.cua.home") == Some(&home)
+            })
+        {
+            return Err(VmmError::other(format!(
+                "{network} is not this Cua home's tree bridge"
+            )));
+        }
+        let mac = i
+            .config
+            .as_ref()
+            .and_then(|config| config.labels.as_ref())
+            .and_then(|labels| labels.get(LABEL_MAC))
+            .and_then(|mac| egress::normalize_mac(mac))
+            .ok_or_else(|| VmmError::other("secure tree attachment has no labelled MAC"))?;
+        let mut aliases = endpoint.aliases.clone().unwrap_or_default();
+        let alias = tree_alias(name, &tree);
+        if !aliases.contains(&alias) {
+            aliases.push(alias);
+        }
+        self.docker
+            .connect_network(
+                network_id,
+                bollard::models::NetworkConnectRequest {
+                    container: container_id.to_string(),
+                    endpoint_config: Some(bollard::models::EndpointSettings {
+                        network_id: Some(network_id.to_string()),
+                        mac_address: Some(mac),
+                        aliases: Some(aliases),
+                        ..Default::default()
+                    }),
+                },
+            )
+            .await
+            .map_err(engine_err)?;
+        let repaired = self
+            .inspect(container_id)
+            .await?
+            .and_then(|i| i.network_settings?.networks)
+            .is_some_and(|mut networks| {
+                networks.len() == 1
+                    && networks
+                        .remove(&network)
+                        .and_then(|endpoint| endpoint.network_id)
+                        .as_deref()
+                        == Some(network_id)
+            });
+        if !repaired {
+            return Err(VmmError::other(format!(
+                "{name} still references its old tree network"
+            )));
+        }
+        Ok(())
+    }
+
     /// Starts container `name` under the policy kept for it: the rules are
     /// written (keyed by its MAC) before it starts and bound to its bridge
     /// port once it runs. A container whose rules cannot be written does
     /// not start, and one whose port cannot be bound is killed.
     pub(crate) async fn start_policed(&self, name: &str) -> Result<()> {
+        if secure() {
+            self.repair_stopped_tree_network(name).await?;
+        }
         // Under the secure default every container is policed.
         let policy = kept(name)
             .map(|k| k.policy)
