@@ -30,6 +30,9 @@ struct FakeRuntime {
     port: u16,
     started: Mutex<Vec<LocalStartSpec>>,
     deleted: Mutex<Vec<String>>,
+    /// Hermetic stand-in for the runtime's owned disk/profile deletion. Only
+    /// paths created by the retention fixtures are ever registered here.
+    owned_fixture_files: Mutex<BTreeMap<String, Vec<std::path::PathBuf>>>,
     running: Mutex<BTreeMap<String, bool>>,
     paused: Mutex<std::collections::BTreeSet<String>>,
     /// Starts never finish (a boot a cancel cuts off).
@@ -186,6 +189,10 @@ impl LocalRuntime for FakeRuntime {
     }
     async fn delete(&self, name: &str) -> Result<(), RuntimeError> {
         self.deleted.lock().unwrap().push(name.into());
+        let files = self.owned_fixture_files.lock().unwrap().remove(name).unwrap_or_default();
+        for file in files {
+            std::fs::remove_file(file).map_err(|e| RuntimeError::Other(e.to_string()))?;
+        }
         self.running.lock().unwrap().remove(name);
         Ok(())
     }
@@ -264,6 +271,7 @@ async fn runtime_fixture(
         port: env.addr.port(),
         started: Mutex::default(),
         deleted: Mutex::default(),
+        owned_fixture_files: Mutex::default(),
         running: Mutex::default(),
         paused: Mutex::default(),
         hang: Default::default(),
@@ -3096,4 +3104,91 @@ async fn a_host_that_predates_sizes_gives_none() {
         })
         .await;
     assert!(r.spaces.is_empty(), "{:?}", r.spaces);
+}
+
+
+// #2847: these are normal SDK registration calls over an existing named local
+// sandbox. The injected runtime is entirely hermetic; it never invokes QEMU,
+// Docker, a real guest or a hardware API. Its delete hook makes data retention
+// assertions causal rather than checking files the fake could never remove.
+fn retention_2847_seed_existing(f: &Fixture, name: &str) -> (std::path::PathBuf, Vec<u8>) {
+    let directory = cua_disk::Layout::new(&f.home).qemu().join(name);
+    std::fs::create_dir_all(&directory).unwrap();
+    let disk = directory.join("disk.qcow2");
+    let bytes = b"hermetic existing owner disk bytes".to_vec();
+    std::fs::write(&disk, &bytes).unwrap();
+    let marker = directory.join("restored-metadata-sentinel");
+    std::fs::write(&marker, b"hermetic saved VM metadata").unwrap();
+    f.rt.owned_fixture_files.lock().unwrap().insert(name.into(), vec![disk.clone(), marker]);
+    f.rt.running.lock().unwrap().insert(name.into(), false);
+    f.spaces.sandboxes().state().save(&cua_sandbox_core::SandboxState::Local(
+        cua_sandbox_core::LocalState {
+            name: name.into(), runtime_type: "qemu".into(), status: "stopped".into(),
+            host: "127.0.0.1".into(), api_port: f.env.addr.port(),
+            disk_path: Some(disk.to_string_lossy().into_owned()),
+            extra: [("env_token".into(), serde_json::json!("existing-owner-token-2847"))].into_iter().collect(),
+            ..Default::default()
+        }
+    )).unwrap();
+    assert_eq!(f.spaces.sandboxes().recorded_env_token(name).as_deref(), Some("existing-owner-token-2847"));
+    (disk, bytes)
+}
+
+fn retention_2847_assert_kept(f: &Fixture, name: &str, disk: &std::path::Path, bytes: &[u8], error: &str) {
+    assert!(disk.exists(), "existing disk was removed after registration failure: {error}; deletes={:?}", f.rt.deleted.lock().unwrap());
+    assert_eq!(std::fs::read(disk).unwrap(), bytes);
+    assert!(disk.parent().unwrap().join("restored-metadata-sentinel").is_file());
+    assert!(f.spaces.sandboxes().state().load(name).is_some(), "existing sandbox record was removed");
+    assert_eq!(f.spaces.sandboxes().recorded_env_token(name).as_deref(), Some("existing-owner-token-2847"));
+    assert!(f.rt.deleted.lock().unwrap().is_empty());
+    assert!(error.contains(&format!("local:{name}")), "missing retained identity: {error}");
+    assert!(error.to_lowercase().contains("retry"), "missing same-name retry guidance: {error}");
+}
+
+#[tokio::test]
+async fn retention_2847_existing_named_vm_survives_forward_failure_and_same_name_retry() {
+    let f = direct_fixture().await;
+    let name = "restored-forward-2847";
+    let (disk, bytes) = retention_2847_seed_existing(&f, name);
+    let mut policy = Host::new(&f.home).policy().unwrap().unwrap();
+    let original_listen = policy.direct.as_ref().unwrap().listen.clone();
+    policy.direct.as_mut().unwrap().listen = "not-a-socket-address".into();
+    std::fs::write(f.host_dir().join("host.json"), serde_json::to_vec(&policy).unwrap()).unwrap();
+    let request = || pb::CreateHostSpaceRequest {
+        image: "linux".into(), name: name.into(), direct: true, kind: "vm".into(), runtime: "qemu".into(),
+        ..Default::default()
+    };
+    let error = f.server.create(&HostCaller::local(), request()).await.unwrap_err().to_string();
+    assert!(error.contains("direct listen address"), "did not reach post-provision forward failure: {error}");
+    assert_eq!(f.rt.started.lock().unwrap().last().unwrap().name, name);
+    retention_2847_assert_kept(&f, name, &disk, &bytes, &error);
+    assert!(provided::load_provided(&f.host_dir()).unwrap().is_empty());
+
+    policy.direct.as_mut().unwrap().listen = original_listen;
+    std::fs::write(f.host_dir().join("host.json"), serde_json::to_vec(&policy).unwrap()).unwrap();
+    let provided = f.server.create(&HostCaller::local(), request()).await.unwrap();
+    assert_eq!(provided.local_space, format!("local:{name}"));
+    assert_eq!(provided.direct_token, "existing-owner-token-2847");
+    assert_eq!(std::fs::read(&disk).unwrap(), bytes);
+    assert_eq!(f.spaces.sandboxes().recorded_env_token(name).as_deref(), Some("existing-owner-token-2847"));
+    assert_eq!(provided::load_provided(&f.host_dir()).unwrap().len(), 1);
+    assert!(f.rt.deleted.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn retention_2847_existing_named_vm_survives_relay_attachment_failure() {
+    let f = fixture(HostProfile::Spare).await;
+    let name = "restored-relay-2847";
+    let (disk, bytes) = retention_2847_seed_existing(&f, name);
+    f.env.state.unadvertise(&["relay_attach"]);
+    f.env.state.set_version("0.1.0");
+    let attach = f.register("ada-token", "space-retain2847").await;
+    let error = f.server.create(&ada(), pb::CreateHostSpaceRequest {
+        image: "linux".into(), name: name.into(), kind: "vm".into(), runtime: "qemu".into(),
+        attach: Some(attach), ..Default::default()
+    }).await.unwrap_err().to_string();
+    assert!(error.contains("too old"), "did not reach post-provision relay rejection: {error}");
+    assert_eq!(f.rt.started.lock().unwrap().last().unwrap().name, name);
+    retention_2847_assert_kept(&f, name, &disk, &bytes, &error);
+    assert!(provided::load_provided(&f.host_dir()).unwrap().is_empty());
 }

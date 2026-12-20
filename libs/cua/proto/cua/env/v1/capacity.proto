@@ -86,7 +86,8 @@ message HostNodeStatus {
   map<string, uint32> warm = 18;
   // Accelerators this host offers to jobs, one per GPU (Apple
   // silicon: one): `<vendor>:<model>:<detail>...`, e.g. `apple:M2 Max:38-core
-  // GPU:96 GB` (unified memory) or `nvidia:L4:23 GB`. Empty: none.
+  // GPU:96 GB` (unified memory) or `nvidia:L4:23 GB`. Empty means none only
+  // when accelerator_inventory_state is reported; otherwise it is unknown.
   repeated string accelerators = 19;
   // This host's IPv4 addresses other machines may reach its jobs on, as
   // `ip/prefix` with the interface's own netmask (`172.31.20.9/20`): LAN
@@ -125,4 +126,8 @@ message HostNodeStatus {
   // silently, so a scheduler places a job that asks for services only on
   // hosts that report `true`, and fails it with a clear error when none do.
   bool job_services = 25;
+  // Optional accelerator metadata: unprobed, probing, reported, or unknown.
+  // CPU capacity never waits for a hardware probe. Empty accelerator metadata
+  // with unprobed/unknown is not a claim that the host has no physical GPUs.
+  string accelerator_inventory_state = 26;
 }
