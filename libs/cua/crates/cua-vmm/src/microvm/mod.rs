@@ -1434,31 +1434,97 @@ impl MicroVmRuntime {
         MemBase::of(&kept)
     }
 
-    /// Kills the VM's processes (no clean shutdown).
-    fn kill(&self, st: &mut VmState) {
-        if self.owns(&st.name, st.fc_pid)
-            && let Some(p) = st.fc_pid
-        {
-            host::signal(p, "KILL");
+    /// Clears a provably exited run. Persisted numeric PIDs, cwd and executable
+    /// names are not process capabilities: legacy live runs cannot be forced
+    /// down safely, so their state and disks remain for authenticated recovery.
+    async fn kill(&self, st: &mut VmState) -> Result<()> {
+        if st.fc_pid.is_some_and(host::pid_alive) || st.pasta_pid.is_some_and(host::pid_alive) {
+            return Err(VmmError::other(format!(
+                "{}: microVM writer ownership is unconfirmed; live processes, state and files preserved",
+                st.name
+            )));
         }
-        if let Some(p) = st.pasta_pid.filter(|p| host::pid_alive(*p)) {
-            // gvproxy outlives a killed cua-vz: only ever signal it if the
-            // pid is still a gvproxy.
-            let ours = self.cfg.vmm == Vmm::Firecracker
-                || vz::pid_path(p).is_some_and(|e| e.to_string_lossy().contains("gvproxy"));
-            if ours {
-                host::signal(p, "TERM");
+        if (st.fc_pid.is_none()
+            && (st.sock_id.is_some() || self.dir(&st.name).join("api.sock").exists()))
+            || (st.pasta_pid.is_none() && self.dir(&st.name).join("gvproxy.pid").exists())
+        {
+            return Err(VmmError::other(format!(
+                "{}: microVM launch identity is unconfirmed; state and files preserved",
+                st.name
+            )));
+        }
+        // A stale numeric PID cannot hide a still-listening monitor. Merely
+        // connect, sending no control request; success or unreadability is
+        // uncertainty, not authority to remove its sockets or disk.
+        let sockets = match (&self.cfg.vmm, &st.sock_id) {
+            (Vmm::Vz, Some(id)) => self.run_dir(id),
+            _ => self.dir(&st.name),
+        };
+        #[cfg(unix)]
+        let mut stale_sockets = Vec::<PathBuf>::new();
+        for file in ["api.sock", "v.sock"] {
+            let path = sockets.join(file);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::FileTypeExt;
+                match std::fs::symlink_metadata(&path) {
+                    Ok(metadata) if metadata.file_type().is_socket() => {
+                        stale_sockets.push(path.clone())
+                    }
+                    Ok(_) => {
+                        return Err(VmmError::other(
+                            "microVM control path is not an owned socket; files preserved",
+                        ));
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                    Err(e) => return Err(e.into()),
+                }
+            }
+            #[cfg(unix)]
+            match tokio::time::timeout(
+                self.cfg.graceful_stop,
+                tokio::net::UnixStream::connect(&path),
+            )
+            .await
+            {
+                Ok(Err(e))
+                    if matches!(
+                        e.kind(),
+                        std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused
+                    ) => {}
+                _ => {
+                    return Err(VmmError::other(format!(
+                        "{}: microVM control endpoint ownership is unconfirmed; state and files preserved",
+                        st.name
+                    )));
+                }
+            }
+            #[cfg(not(unix))]
+            if path.exists() {
+                return Err(VmmError::other(
+                    "microVM control endpoint ownership is unconfirmed; state and files preserved",
+                ));
             }
         }
-        if let Some(id) = st.sock_id.take() {
-            let _ = std::fs::remove_dir_all(self.run_dir(&id));
+        #[cfg(unix)]
+        for path in stale_sockets {
+            std::fs::remove_file(path)?;
         }
+        if let Some(id) = &st.sock_id {
+            match std::fs::remove_dir_all(self.run_dir(id)) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e.into()),
+            }
+        }
+        st.sock_id = None;
         st.fc_pid = None;
         st.pasta_pid = None;
         st.paused = false;
         st.host_ports.clear();
         st.mem_base = None;
         drop_bases(&self.dir(&st.name), None);
+        Ok(())
     }
 
     async fn wait_exit(&self, st: &VmState, timeout: Duration) -> bool {
@@ -1541,7 +1607,7 @@ impl MicroVmRuntime {
                         // A snapshot this host cannot load (a new kernel,
                         // a changed CPU): drop it and boot cold.
                         tracing::warn!(golden = %g.display(), error = %e, "golden snapshot did not restore; booting cold");
-                        self.kill(st);
+                        self.kill(st).await?;
                         let _ = std::fs::remove_dir_all(&g);
                         let _ = std::fs::remove_file(self.dir(&st.name).join("scratch.ext4"));
                     }
@@ -1657,7 +1723,7 @@ impl MicroVmRuntime {
                 t_launch = started.elapsed();
                 let api = self.api(&st.name);
                 if let Err(e) = api.load(&snap.join("vmstate"), &snap.join("mem")).await {
-                    self.kill(st);
+                    self.kill(st).await?;
                     self.save(st)?;
                     return Err(e);
                 }
@@ -1673,7 +1739,7 @@ impl MicroVmRuntime {
                     .launch_vz(st, &kernel, &initrd, Some(&snap.join("vzstate")), timeout)
                     .await
                 {
-                    self.kill(st);
+                    self.kill(st).await?;
                     self.save(st)?;
                     return Err(e);
                 }
@@ -2335,10 +2401,10 @@ impl Runtime for MicroVmRuntime {
             if st.egress.is_none() && !spec.egress.is_empty() {
                 st.egress = Some(spec.egress.clone());
             }
-            self.kill(&mut st);
+            self.kill(&mut st).await?;
             let _vcpus = self.reserve_vcpus(st.cpus)?;
             if let Err(e) = self.boot(&mut st, false, spec.ready_timeout).await {
-                self.kill(&mut st);
+                self.kill(&mut st).await?;
                 let _ = self.save(&st);
                 return Err(e);
             }
@@ -2409,7 +2475,7 @@ impl Runtime for MicroVmRuntime {
         }
         .await;
         if let Err(e) = result {
-            self.kill(&mut st);
+            self.kill(&mut st).await?;
             // Keep the console for `why did it fail`.
             let logs = self.cfg.root.join("logs");
             let kept = logs.join(format!("{}.log", st.name));
@@ -2448,7 +2514,7 @@ impl Runtime for MicroVmRuntime {
                 tracing::warn!(name, "microVM did not power off; killing it");
             }
         }
-        self.kill(&mut st);
+        self.kill(&mut st).await?;
         self.save(&st)
     }
 
@@ -2549,7 +2615,7 @@ impl Runtime for MicroVmRuntime {
         .await;
         if let Err(e) = bound {
             // Never hand out a member that may still hold another identity.
-            self.kill(&mut st);
+            self.kill(&mut st).await?;
             let _ = self.save(&st);
             return Err(e);
         }
@@ -2735,7 +2801,7 @@ impl Runtime for MicroVmRuntime {
         let lock = self.lock_for(name);
         let _g = lock.lock().await;
         let mut st = self.load(name)?;
-        self.kill(&mut st);
+        self.kill(&mut st).await?;
         let _ = self.wait_exit(&st, Duration::from_secs(5)).await;
         std::fs::remove_dir_all(self.dir(name))?;
         Ok(())
@@ -2798,6 +2864,207 @@ pub fn list_checkpoints(rt: &MicroVmRuntime) -> Vec<SnapshotMeta> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn ownership_fixture(root: &Path, vmm: Vmm) -> (MicroVmRuntime, VmState) {
+        let rt = MicroVmRuntime::new(MicroVmConfig {
+            root: root.to_path_buf(),
+            vmm,
+            graceful_stop: Duration::from_millis(100),
+            ..Default::default()
+        });
+        let meta = SnapshotMeta {
+            name: "source".into(),
+            source: None,
+            image: "fixture".into(),
+            base: "base".into(),
+            base_format: BaseFormat::Squashfs,
+            cpus: 1,
+            memory_mb: 256,
+            disk_gb: 1,
+            ports: vec![],
+            boot: BootConfig::default(),
+            probes: vec![],
+            restrict_network: false,
+            egress: None,
+            memory: false,
+            created_at: 1,
+            pinned: false,
+        };
+        let st = rt.new_state("vm", &meta);
+        rt.save(&st).unwrap();
+        std::fs::write(rt.dir("vm").join("scratch.ext4"), b"preserve scratch disk").unwrap();
+        (rt, st)
+    }
+
+    #[cfg(any(unix, windows))]
+    struct OwnedChild(std::process::Child);
+
+    #[cfg(any(unix, windows))]
+    impl Drop for OwnedChild {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    #[cfg(any(unix, windows))]
+    fn foreign_child(cwd: &Path) -> OwnedChild {
+        #[cfg(unix)]
+        let mut command = {
+            let mut c = std::process::Command::new("sleep");
+            c.arg("300");
+            c
+        };
+        #[cfg(windows)]
+        let mut command = {
+            let mut c = std::process::Command::new("powershell.exe");
+            c.args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                "Start-Sleep -Seconds 300",
+            ]);
+            c
+        };
+        OwnedChild(
+            command
+                .current_dir(cwd)
+                .stdin(std::process::Stdio::null())
+                .spawn()
+                .unwrap(),
+        )
+    }
+
+    #[cfg(any(unix, windows))]
+    #[tokio::test]
+    async fn live_monitor_and_network_pids_never_authorize_cleanup_even_in_the_vm_cwd() {
+        for network in [false, true] {
+            let d = tempfile::tempdir().unwrap();
+            let (rt, mut st) = ownership_fixture(d.path(), Vmm::Firecracker);
+            let mut child = foreign_child(&rt.dir("vm"));
+            st.fc_pid = (!network).then_some(child.0.id());
+            st.pasta_pid = network.then_some(child.0.id());
+            st.sock_id = Some("owned-run".into());
+            std::fs::create_dir_all(rt.run_dir("owned-run")).unwrap();
+            std::fs::write(rt.run_dir("owned-run").join("retain"), b"owned IPC state").unwrap();
+            rt.save(&st).unwrap();
+            let before = std::fs::read(rt.dir("vm").join("state.json")).unwrap();
+            assert!(
+                rt.delete("vm")
+                    .await
+                    .unwrap_err()
+                    .to_string()
+                    .contains("unconfirmed")
+            );
+            assert!(
+                child.0.try_wait().unwrap().is_none(),
+                "foreign Child survives"
+            );
+            assert_eq!(
+                std::fs::read(rt.dir("vm").join("state.json")).unwrap(),
+                before
+            );
+            assert_eq!(
+                std::fs::read(rt.dir("vm").join("scratch.ext4")).unwrap(),
+                b"preserve scratch disk"
+            );
+            assert!(rt.run_dir("owned-run").join("retain").exists());
+        }
+    }
+
+    #[cfg(any(unix, windows))]
+    #[tokio::test]
+    async fn unknown_live_pid_stop_and_start_preserve_state_and_never_launch_a_replacement() {
+        let d = tempfile::tempdir().unwrap();
+        let (rt, mut st) = ownership_fixture(d.path(), Vmm::Firecracker);
+        let mut child = foreign_child(d.path());
+        #[cfg(unix)]
+        {
+            st.fc_pid = Some(child.0.id());
+        }
+        #[cfg(windows)]
+        {
+            st.pasta_pid = Some(child.0.id());
+        }
+        rt.save(&st).unwrap();
+        let before = std::fs::read(rt.dir("vm").join("state.json")).unwrap();
+        assert!(rt.stop("vm").await.is_err());
+        assert!(
+            rt.start(&StartSpec::new("vm", ImageSource::Existing))
+                .await
+                .is_err()
+        );
+        assert!(child.0.try_wait().unwrap().is_none());
+        assert_eq!(
+            std::fs::read(rt.dir("vm").join("state.json")).unwrap(),
+            before
+        );
+        assert!(rt.dir("vm").join("scratch.ext4").exists());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_listening_monitor_with_a_dead_recorded_pid_preserves_its_files() {
+        let d = tempfile::tempdir().unwrap();
+        let (rt, mut st) = ownership_fixture(d.path(), Vmm::Firecracker);
+        st.fc_pid = Some(0);
+        rt.save(&st).unwrap();
+        let _listener =
+            std::os::unix::net::UnixListener::bind(rt.dir("vm").join("api.sock")).unwrap();
+        assert!(
+            rt.delete("vm")
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("endpoint ownership")
+        );
+        assert!(rt.dir("vm").join("scratch.ext4").exists());
+        assert!(rt.dir("vm").join("state.json").exists());
+    }
+
+    #[tokio::test]
+    async fn a_run_without_a_recorded_monitor_pid_preserves_its_launch_files() {
+        let d = tempfile::tempdir().unwrap();
+        let (rt, mut st) = ownership_fixture(d.path(), Vmm::Vz);
+        st.sock_id = Some("pending".into());
+        std::fs::create_dir_all(rt.run_dir("pending")).unwrap();
+        std::fs::write(rt.run_dir("pending").join("retain"), b"pending launch").unwrap();
+        rt.save(&st).unwrap();
+        assert!(
+            rt.delete("vm")
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("launch identity")
+        );
+        assert!(rt.run_dir("pending").join("retain").exists());
+        assert!(rt.dir("vm").join("scratch.ext4").exists());
+    }
+
+    #[tokio::test]
+    async fn a_provably_exited_run_can_remove_its_state_disk_and_socket_directory() {
+        let d = tempfile::tempdir().unwrap();
+        let (rt, mut st) = ownership_fixture(d.path(), Vmm::Vz);
+        #[cfg(unix)]
+        let mut child = std::process::Command::new("true").spawn().unwrap();
+        #[cfg(windows)]
+        let mut child = std::process::Command::new("cmd")
+            .args(["/C", "exit 0"])
+            .spawn()
+            .unwrap();
+        #[cfg(any(unix, windows))]
+        {
+            st.fc_pid = Some(child.id());
+            child.wait().unwrap();
+        }
+        st.sock_id = Some("exited".into());
+        std::fs::create_dir_all(rt.run_dir("exited")).unwrap();
+        std::fs::write(rt.run_dir("exited").join("retain"), b"exited run").unwrap();
+        rt.save(&st).unwrap();
+        rt.delete("vm").await.unwrap();
+        assert!(!rt.dir("vm").exists());
+        assert!(!rt.run_dir("exited").exists());
+    }
 
     fn run() -> crate::runtime::OciRunConfig {
         crate::runtime::OciRunConfig {

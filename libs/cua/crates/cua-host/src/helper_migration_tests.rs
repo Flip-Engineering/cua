@@ -434,7 +434,10 @@ async fn setup_with_the_app_installed_uses_the_helper_and_retires_the_old_agent(
     let old = old_install().await;
     let registrations = old.relay.register_calls();
     let helper = FakeHelper::new(Helper::Works, &old.relay);
-    let host = old.host(&helper);
+    // Setup also checks the previous runner before changing its records.
+    // Keep that OS boundary fake, just like the helper and legacy agent.
+    let previous = Arc::new(FakeServiceManager::default());
+    let host = old.host(&helper).with_service_manager(previous.clone());
     // `cua host setup` again (the runner is auto): it must not write the
     // old LaunchAgent, and needs no download.
     let mut opts = SetupOptions::relay(&old.relay.url);
@@ -444,6 +447,7 @@ async fn setup_with_the_app_installed_uses_the_helper_and_retires_the_old_agent(
     assert_eq!(s.machine_id.as_deref(), Some(old.machine.as_str()));
     assert_eq!(old.relay.register_calls(), registrations + 1);
     assert_eq!(helper.calls(), ["install", "start"]);
+    assert!(previous.calls.lock().unwrap().is_empty());
     assert_eq!(old.legacy.calls(), ["bootout"]);
     assert!(!old.legacy.plist.exists() && !host.paths().driver_bin().exists());
     assert_eq!(host.config().unwrap().unwrap().runner, "app-helper");

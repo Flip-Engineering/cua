@@ -1374,6 +1374,12 @@ impl Host {
             (Some(m), _) => m.kind(),
             (None, r) => r.resolve(),
         };
+        // Check the process fallback before tokens, driver or config files
+        // change. A later guarded start failure must not erase its records.
+        if let Some(previous) = self.config()? {
+            self.manager_for_config(&previous).check_reconfiguration()?;
+        }
+        self.manager(runner).check_reconfiguration()?;
         // The app's helper runs the cua-spacesd sealed in the app; its
         // launcher is the driver the config names (and the permission
         // checks ask).
@@ -1578,7 +1584,7 @@ impl Host {
         manager.install(&self.service_spec(&config))?;
         manager.start()?;
         if let Err(e) = confirm_running(manager.as_ref(), &self.paths.log()).await {
-            let _ = manager.stop();
+            manager.stop()?;
             return Err(e);
         }
         let _ = crate::provided::audit(
@@ -1639,7 +1645,7 @@ impl Host {
         if !free(preferred[0]) && manager.state().installed {
             // Perhaps this user's own service: stop it and give it a moment
             // to let go of its sockets.
-            let _ = manager.stop();
+            manager.stop()?;
             let deadline = tokio::time::Instant::now() + PORT_RELEASE_WAIT;
             while !free(preferred[0]) && tokio::time::Instant::now() < deadline {
                 tokio::time::sleep(std::time::Duration::from_millis(100)).await;
@@ -2688,7 +2694,9 @@ impl Host {
                 ))
             }
             Err(e) => {
-                let _ = helper.uninstall();
+                // An unconfirmed replacement must not be followed by a
+                // second live service or by discarding its recovery state.
+                helper.uninstall()?;
                 if moved {
                     let _ = move_file(&backup, &plist);
                 }
@@ -2868,7 +2876,7 @@ impl Host {
         self.manager_for_config(&config).uninstall()?;
         if config.runner == RunnerKind::AppHelper.as_str() {
             // Whatever an interrupted move left of the old agent.
-            let _ = self.retire_legacy();
+            self.retire_legacy()?;
         }
         remove_dir_retrying(&self.paths.dir).await?;
         match relay_error {
@@ -3096,6 +3104,99 @@ mod tests {
     }
 
     use super::*;
+
+    #[tokio::test]
+    async fn failed_helper_cleanup_preserves_recovery_files_and_never_restarts_the_old_writer() {
+        struct Legacy {
+            plist: PathBuf,
+            starts: std::sync::atomic::AtomicUsize,
+        }
+        impl crate::helper_migration::LegacyService for Legacy {
+            fn found(&self) -> service::LegacyAgent {
+                service::LegacyAgent {
+                    plist: true,
+                    loaded: true,
+                    running: true,
+                }
+            }
+            fn plist(&self) -> PathBuf {
+                self.plist.clone()
+            }
+            fn bootout(&self) -> Result<()> {
+                Ok(())
+            }
+            fn bootstrap(&self) -> Result<()> {
+                self.starts
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Ok(())
+            }
+        }
+        struct UnconfirmedHelper;
+        impl ServiceManager for UnconfirmedHelper {
+            fn kind(&self) -> RunnerKind {
+                RunnerKind::AppHelper
+            }
+            fn install(&self, _: &ServiceSpec) -> Result<()> {
+                Err(Error::Service("install failed".into()))
+            }
+            fn start(&self) -> Result<()> {
+                Err(Error::Service("unconfirmed writer".into()))
+            }
+            fn stop(&self) -> Result<()> {
+                Err(Error::Service("unconfirmed writer".into()))
+            }
+            fn uninstall(&self) -> Result<()> {
+                Err(Error::Service("unconfirmed writer".into()))
+            }
+            fn state(&self) -> service::ServiceState {
+                service::ServiceState {
+                    installed: true,
+                    running: true,
+                    kind: "app-helper".into(),
+                    detail: "unconfirmed".into(),
+                }
+            }
+            fn port_free(&self, _: SocketAddr, _: crate::ports::Transport) -> bool {
+                true
+            }
+        }
+        let root = tempfile::tempdir().unwrap();
+        let host = Host::new(root.path());
+        std::fs::create_dir_all(host.paths.driver_bin().parent().unwrap()).unwrap();
+        std::fs::write(host.paths.driver_bin(), b"preserve old binary").unwrap();
+        let config = HostConfig {
+            mode: "direct".into(),
+            runner: "launchd".into(),
+            sharing: false,
+            ..Default::default()
+        };
+        write_json(&host.paths.config(), &config).unwrap();
+        let before = std::fs::read(host.paths.config()).unwrap();
+        let legacy = Arc::new(Legacy {
+            plist: root.path().join("old.plist"),
+            starts: std::sync::atomic::AtomicUsize::new(0),
+        });
+        std::fs::write(&legacy.plist, b"preserve old launch record").unwrap();
+        let app = root.path().join("Cua Spaces.app");
+        let host = host.with_app_helper(app.clone(), Arc::new(UnconfirmedHelper), legacy.clone());
+        assert!(
+            host.move_to_helper(config, &app, legacy.clone(), "fixture")
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("unconfirmed")
+        );
+        assert_eq!(legacy.starts.load(std::sync::atomic::Ordering::SeqCst), 0);
+        assert_eq!(
+            std::fs::read(host.paths.dir.join(helper_migration::LEGACY_PLIST_BACKUP)).unwrap(),
+            b"preserve old launch record"
+        );
+        assert_eq!(
+            std::fs::read(host.paths.driver_bin()).unwrap(),
+            b"preserve old binary"
+        );
+        assert_eq!(std::fs::read(host.paths.config()).unwrap(), before);
+    }
 
     #[test]
     fn machine_ids_match_the_relay_rule() {

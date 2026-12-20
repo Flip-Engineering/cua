@@ -770,6 +770,7 @@ impl NodeJobs {
         let used_cpu = g.used_millicpus + u64::from(ext.millicpus);
         let used_mem = g.used_memory_mb + ext.memory_mb;
         let vm_warming = vm_warming_mb(&g);
+        let (accelerators, accelerator_inventory_state) = crate::sysinfo::accelerator_inventory();
         let mut st = pb::HostNodeStatus {
             boot_id: self.cfg.boot_id.clone(),
             epoch: self.meta.epoch,
@@ -795,7 +796,8 @@ impl NodeJobs {
             dedicated: offers.kinds.iter().any(|k| k == crate::model::KIND_MACHINE),
             job_services: true,
             kinds: offers.kinds,
-            accelerators: crate::sysinfo::accelerators(),
+            accelerators,
+            accelerator_inventory_state,
             addresses: crate::sysinfo::addresses(),
             usd_per_hour: crate::sysinfo::usd_per_hour(),
             self_fence_after_ms: {

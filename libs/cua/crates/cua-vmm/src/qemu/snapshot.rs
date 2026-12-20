@@ -79,6 +79,7 @@ const MIGRATE_TIMEOUT: Duration = Duration::from_secs(600);
 /// A golden snapshot being recorded (renamed to its key when done).
 const REC_PREFIX: &str = ".rec-";
 /// A recording older than this was left by a process that died.
+#[cfg(test)]
 const STALE_RECORDING: Duration = Duration::from_secs(3600);
 /// The migration stream inside a snapshot directory.
 const STATE: &str = "state.mig";
@@ -506,6 +507,7 @@ impl QemuRuntime {
             qmp_socket: None,
             vnc_password: None,
             pid: None,
+            process_birth: None,
             snapshots: vec![],
             paused: false,
             restore_from: None,
@@ -600,14 +602,18 @@ impl QemuRuntime {
             q.set_migrate_capabilities(&[("x-ignore-shared", true)])
                 .await?;
             q.migrate_to_file(&tmp.join(STATE), MIGRATE_TIMEOUT).await?;
-            let _ = q.quit().await;
-            if let Some(pid) = tpl.pid
-                && !Self::wait_exit(pid, Duration::from_secs(10)).await
-            {
-                host::signal(pid, "KILL");
-                Self::wait_exit(pid, Duration::from_secs(5)).await;
+            q.quit().await?;
+            let birth = tpl.process_birth.as_ref().ok_or_else(|| {
+                VmmError::other("unconfirmed helper process birth; files preserved")
+            })?;
+            let pid = tpl
+                .pid
+                .ok_or_else(|| VmmError::other("unconfirmed helper process; files preserved"))?;
+            if !Self::wait_owned_exit(pid, birth, Duration::from_secs(10)).await {
+                return Err(VmmError::other("helper exit unconfirmed; files preserved"));
             }
             tpl.pid = None;
+            tpl.process_birth = None;
             let _ = std::fs::remove_file(tmp.join("seed.iso"));
             std::fs::write(
                 tmp.join("meta.json"),
@@ -630,7 +636,7 @@ impl QemuRuntime {
         }
         .await;
         if let Err(e) = res {
-            let _ = self.force_stop(&mut tpl, Duration::ZERO).await;
+            self.force_stop(&mut tpl, Duration::ZERO).await?;
             let _ = std::fs::remove_dir_all(&tmp);
             return Err(e);
         }
@@ -643,36 +649,19 @@ impl QemuRuntime {
         let Ok(rd) = std::fs::read_dir(root) else {
             return;
         };
-        for e in rd.flatten() {
-            let p = e.path();
-            let stale = e.file_name().to_string_lossy().starts_with(REC_PREFIX)
-                && std::fs::metadata(&p)
-                    .and_then(|m| m.modified())
-                    .ok()
-                    .and_then(|t| t.elapsed().ok())
-                    .is_some_and(|age| age > STALE_RECORDING);
-            if !stale {
-                continue;
+        for entry in rd.flatten() {
+            if entry.file_name().to_string_lossy().starts_with(REC_PREFIX) {
+                // Legacy recording pidfiles contain no native identity or
+                // private monitor capability. Age/path text proves neither
+                // ownership nor that the disk has no writer. Preserve them.
+                tracing::debug!(dir = %entry.path().display(), "retaining unconfirmed golden recording");
             }
-            if let Some(pid) = std::fs::read_to_string(p.join("qemu.pid"))
-                .ok()
-                .and_then(|s| s.trim().parse::<u32>().ok())
-                .filter(|pid| host::pid_alive(*pid))
-                // Only the template VM itself (a pid may have been reused).
-                .filter(|pid| {
-                    host::pid_command(*pid).is_some_and(|c| c.contains(&p.display().to_string()))
-                })
-            {
-                host::signal(pid, "KILL");
-            }
-            tracing::debug!(dir = %p.display(), "removing a stale golden recording");
-            let _ = std::fs::remove_dir_all(&p);
         }
     }
 
     /// A QMP session to `st` (which need not be a saved entry).
     pub(crate) async fn qmp_at(&self, st: &QemuState) -> Result<QmpClient> {
-        QmpClient::connect(&super::qmp_addr(st)?).await
+        Self::owned_qmp(st).await.map(|(q, _, _)| q)
     }
 
     /// Makes new instance `st` a restore of golden `snap`: its disk becomes
@@ -1010,17 +999,7 @@ impl QemuRuntime {
             Ok(())
         }
         .await;
-        let _ = std::fs::remove_file(&state);
-        if let Err(e) = moved {
-            let _ = self.force_stop(st, Duration::ZERO).await;
-            st.paused = false;
-            let _ = self.save(st);
-            return Err(VmmError::other(format!(
-                "{} could not be moved into its network namespace and is stopped (start it \
-                 again): {e}",
-                st.name
-            )));
-        }
+        self.finish_relaunch_attempt(st, &state, moved).await?;
         st.paused = was_paused;
         // The guest's clock stood still while it moved.
         if !was_paused
@@ -1030,6 +1009,28 @@ impl QemuRuntime {
             tracing::warn!(name = st.name, error = %e, "could not step the guest clock after a move");
         }
         self.save(st)
+    }
+
+    /// A failed replacement may still be writing its migration stream.
+    /// Preserve that durable state until its process has affirmatively exited.
+    pub(super) async fn finish_relaunch_attempt(
+        &self,
+        st: &mut QemuState,
+        state: &Path,
+        moved: Result<()>,
+    ) -> Result<()> {
+        if let Err(e) = moved {
+            self.force_stop(st, Duration::ZERO).await?;
+            let _ = std::fs::remove_file(state);
+            st.paused = false;
+            self.save(st)?;
+            return Err(VmmError::other(format!(
+                "{} could not be moved into its network namespace and is stopped (start it again): {e}",
+                st.name
+            )));
+        }
+        let _ = std::fs::remove_file(state);
+        Ok(())
     }
 
     /// Guest RAM of entry `st` when it boots: its own `mem.ram`, mapped
@@ -1064,10 +1065,18 @@ impl QemuRuntime {
     ) -> Result<MemorySnapshot> {
         let started = std::time::Instant::now();
         let tmp = snap.dir.join(".share");
-        let _ = std::fs::remove_dir_all(&tmp);
+        if tmp.exists() {
+            return Err(VmmError::other(
+                "previous snapshot helper ownership is unconfirmed; files preserved",
+            ));
+        }
         std::fs::create_dir_all(&tmp)?;
         let ram = snap.dir.join(RAM);
-        let _ = std::fs::remove_file(&ram);
+        if ram.exists() {
+            return Err(VmmError::other(
+                "previous snapshot RAM ownership is unconfirmed; file preserved",
+            ));
+        }
         let out = tmp.join(STATE);
         let mut helper = QemuState {
             kind: super::EntryKind::Instance,
@@ -1080,6 +1089,7 @@ impl QemuRuntime {
             qmp_socket: None,
             vnc_password: None,
             pid: None,
+            process_birth: None,
             snapshots: vec![],
             paused: false,
             restore_from: None,
@@ -1125,19 +1135,23 @@ impl QemuRuntime {
             q.set_migrate_capabilities(&[("x-ignore-shared", true)])
                 .await?;
             q.migrate_to_file(&out, MIGRATE_TIMEOUT).await?;
-            let _ = q.quit().await;
-            if let Some(pid) = helper.pid
-                && !Self::wait_exit(pid, Duration::from_secs(10)).await
-            {
-                host::signal(pid, "KILL");
-                Self::wait_exit(pid, Duration::from_secs(5)).await;
+            q.quit().await?;
+            let birth = helper.process_birth.as_ref().ok_or_else(|| {
+                VmmError::other("unconfirmed helper process birth; files preserved")
+            })?;
+            let pid = helper
+                .pid
+                .ok_or_else(|| VmmError::other("unconfirmed helper process; files preserved"))?;
+            if !Self::wait_owned_exit(pid, birth, Duration::from_secs(10)).await {
+                return Err(VmmError::other("helper exit unconfirmed; files preserved"));
             }
             helper.pid = None;
+            helper.process_birth = None;
             std::fs::rename(&out, snap.dir.join(STATE))?;
             Ok(())
         }
         .await;
-        let _ = self.force_stop(&mut helper, Duration::ZERO).await;
+        self.force_stop(&mut helper, Duration::ZERO).await?;
         let log = std::fs::read_to_string(tmp.join("qemu.log")).unwrap_or_default();
         let _ = std::fs::remove_dir_all(&tmp);
         if let Err(e) = res {
@@ -1164,6 +1178,20 @@ impl QemuRuntime {
         })
     }
 
+    /// A legacy cache entry can be removed only after native process exit
+    /// is affirmative. A live reused PID retains it; no name heuristics.
+    fn golden_writer_exited(dir: &Path) -> bool {
+        if super::launch_records_present(dir).unwrap_or(true) || dir.join(".share").exists() {
+            return false;
+        }
+        std::fs::read_to_string(dir.join("qemu.pid"))
+            .ok()
+            .and_then(|s| s.trim().parse::<u32>().ok())
+            .is_some_and(|pid| {
+                super::process_identity::observe(pid) == super::process_identity::Observation::Dead
+            })
+    }
+
     /// Removes golden snapshots no entry uses beyond the
     /// [`super::QemuConfig::golden_keep`] most recently used.
     fn gc_golden(&self) {
@@ -1173,7 +1201,12 @@ impl QemuRuntime {
         let mut all: Vec<(std::time::SystemTime, PathBuf)> = rd
             .flatten()
             .map(|e| e.path())
-            .filter(|p| p.join("meta.json").is_file())
+            .filter(|p| {
+                p.join("meta.json").is_file()
+                    && !super::launch_records_present(p).unwrap_or(true)
+                    && !p.join(".share").exists()
+                    && Self::golden_writer_exited(p)
+            })
             .map(|p| {
                 let t = crate::disk::last_used(&p).unwrap_or(std::time::UNIX_EPOCH);
                 (t, p)
@@ -1218,7 +1251,12 @@ impl QemuRuntime {
         };
         for e in rd.flatten() {
             let p = e.path();
-            if !used.iter().any(|u| u.starts_with(&p)) {
+            if !used.iter().any(|u| u.starts_with(&p))
+                && p.join("meta.json").is_file()
+                && !super::launch_records_present(&p).unwrap_or(true)
+                && !p.join(".share").exists()
+                && Self::golden_writer_exited(&p)
+            {
                 std::fs::remove_dir_all(&p)?;
             }
         }
@@ -1227,7 +1265,13 @@ impl QemuRuntime {
 
     /// Removes golden snapshot `snap` (one that failed to restore).
     pub(crate) fn drop_golden(&self, snap: &MemorySnapshot) {
-        if snap.golden && snap.dir.starts_with(self.golden_root()) {
+        if snap.golden
+            && snap.dir.starts_with(self.golden_root())
+            && snap.dir.join("meta.json").is_file()
+            && !super::launch_records_present(&snap.dir).unwrap_or(true)
+            && !snap.dir.join(".share").exists()
+            && Self::golden_writer_exited(&snap.dir)
+        {
             let _ = std::fs::remove_dir_all(&snap.dir);
         }
     }
@@ -1315,6 +1359,7 @@ mod tests {
             qmp_socket: None,
             vnc_password: None,
             pid: None,
+            process_birth: None,
             accel: String::new(),
             ssh: None,
             restrict_network: false,
@@ -1370,12 +1415,18 @@ mod tests {
             std::fs::create_dir_all(&p).unwrap();
             std::fs::write(p.join("meta.json"), b"{}").unwrap();
             std::fs::write(p.join("disk.qcow2"), b"").unwrap();
+            // Completed cache entries have affirmative native exit proof.
+            std::fs::write(p.join("qemu.pid"), b"0").unwrap();
             crate::disk::mark_used_at(&p, std::time::SystemTime::now() - Duration::from_secs(age));
             p
         };
         let used_old = gold("aaa", 4000);
         let newest = gold("bbb", 10);
         let older = gold("ccc", 2000);
+        let unknown_writer = gold("unknown", 5000);
+        std::fs::remove_file(unknown_writer.join("qemu.pid")).unwrap();
+        let live_writer = gold("live", 5000);
+        std::fs::write(live_writer.join("qemu.pid"), std::process::id().to_string()).unwrap();
         // An entry about to restore the oldest golden.
         let mut vm = entry("vm", d.path().join("vm").join("disk.qcow2"));
         vm.restore_from = Some(MemorySnapshot {
@@ -1402,6 +1453,14 @@ mod tests {
             "the newest unused one is within the budget"
         );
         assert!(!older.exists(), "beyond the budget");
+        assert!(
+            unknown_writer.exists(),
+            "missing writer identity is preserved"
+        );
+        assert!(
+            live_writer.exists(),
+            "a live unconfirmed writer is preserved"
+        );
     }
 
     #[test]
@@ -1411,5 +1470,32 @@ mod tests {
         assert_eq!(a.len(), 32);
         assert!(a.chars().all(|c| c.is_ascii_hexdigit()));
         assert_ne!(a, b);
+    }
+}
+
+#[cfg(all(test, unix))]
+mod stale_ownership_tests {
+    use super::*;
+    #[test]
+    fn stale_recording_with_a_live_foreign_pid_keeps_process_and_files() {
+        let root = tempfile::tempdir().unwrap();
+        let recording = root.path().join(format!("{REC_PREFIX}unknown"));
+        std::fs::create_dir(&recording).unwrap();
+        let mut child = std::process::Command::new("sleep")
+            .arg("300")
+            .spawn()
+            .unwrap();
+        std::fs::write(recording.join("qemu.pid"), child.id().to_string()).unwrap();
+        std::fs::write(recording.join("disk.qcow2"), b"keep unknown writer disk").unwrap();
+        let age = std::time::SystemTime::now() - STALE_RECORDING - Duration::from_secs(1);
+        filetime::set_file_mtime(&recording, filetime::FileTime::from_system_time(age)).unwrap();
+        QemuRuntime::clean_stale_recordings(root.path());
+        assert!(child.try_wait().unwrap().is_none());
+        assert_eq!(
+            std::fs::read(recording.join("disk.qcow2")).unwrap(),
+            b"keep unknown writer disk"
+        );
+        child.kill().unwrap();
+        child.wait().unwrap();
     }
 }

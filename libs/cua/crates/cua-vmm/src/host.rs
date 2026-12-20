@@ -436,13 +436,14 @@ pub fn now_secs() -> u64 {
 pub fn pid_alive(pid: u32) -> bool {
     #[cfg(unix)]
     {
-        // kill(pid, 0) via the `kill` utility keeps us free of libc bindings.
-        std::process::Command::new("kill")
-            .args(["-0", &pid.to_string()])
-            .stderr(Stdio::null())
-            .status()
-            .map(|s| s.success())
-            .unwrap_or(false)
+        if pid == 0 || pid > i32::MAX as u32 {
+            return false;
+        }
+        // Signal zero only queries existence. EPERM and every unreadable or
+        // unexpected result remain live/unknown; only ESRCH proves absence.
+        // SAFETY: positive representable PID, signal zero has no side effect.
+        let result = unsafe { libc::kill(pid as libc::pid_t, 0) };
+        unix_pid_query_alive(result, std::io::Error::last_os_error().raw_os_error())
     }
     #[cfg(windows)]
     {
@@ -455,15 +456,18 @@ pub fn pid_alive(pid: u32) -> bool {
     }
 }
 
+#[cfg(unix)]
+fn unix_pid_query_alive(result: libc::c_int, error: Option<i32>) -> bool {
+    result == 0 || error != Some(libc::ESRCH)
+}
+
 /// Opens the pid with query rights and checks its exit code. A pid that no
 /// longer exists fails to open with `ERROR_INVALID_PARAMETER`; one we may not
-/// query (`ERROR_ACCESS_DENIED`, e.g. another user's or a protected process)
-/// exists, so it counts as alive rather than as exited.
+/// query (including access denied or transient resource errors) remains
+/// live/unknown rather than being mistaken for an exited process.
 #[cfg(windows)]
 fn windows_pid_alive(pid: u32) -> bool {
-    use windows_sys::Win32::Foundation::{
-        CloseHandle, ERROR_ACCESS_DENIED, GetLastError, STILL_ACTIVE,
-    };
+    use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, STILL_ACTIVE};
     use windows_sys::Win32::System::Threading::{
         GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
     };
@@ -476,7 +480,7 @@ fn windows_pid_alive(pid: u32) -> bool {
     let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
     if handle.is_null() {
         // SAFETY: reads this thread's last error, set by OpenProcess.
-        return unsafe { GetLastError() } == ERROR_ACCESS_DENIED;
+        return windows_pid_open_error_alive(unsafe { GetLastError() });
     }
     let mut code = 0u32;
     // SAFETY: `handle` is a valid process handle opened above and `code` is a
@@ -488,6 +492,11 @@ fn windows_pid_alive(pid: u32) -> bool {
         // that exits with code 259, STILL_ACTIVE, reads as alive.)
         !queried || code == STILL_ACTIVE as u32
     }
+}
+
+#[cfg(windows)]
+fn windows_pid_open_error_alive(error: u32) -> bool {
+    error != windows_sys::Win32::Foundation::ERROR_INVALID_PARAMETER
 }
 
 /// The command line of a process, or `None` when it is gone (or off Unix).
@@ -758,6 +767,31 @@ mod tests {
         // Reaped (and, on Windows, its last handle closed): gone.
         drop(child);
         assert!(!pid_alive(pid));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_denied_or_unreadable_pid_query_never_proves_exit() {
+        assert!(unix_pid_query_alive(-1, Some(libc::EPERM)));
+        assert!(unix_pid_query_alive(-1, Some(libc::EACCES)));
+        assert!(unix_pid_query_alive(-1, Some(libc::EIO)));
+        assert!(unix_pid_query_alive(-1, None));
+        assert!(unix_pid_query_alive(0, Some(libc::ESRCH)));
+        assert!(!unix_pid_query_alive(-1, Some(libc::ESRCH)));
+        assert!(!pid_alive(0));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_denied_or_unreadable_pid_query_never_proves_exit() {
+        use windows_sys::Win32::Foundation::{
+            ERROR_ACCESS_DENIED, ERROR_INVALID_PARAMETER, ERROR_NOT_ENOUGH_MEMORY,
+        };
+        assert!(windows_pid_open_error_alive(ERROR_ACCESS_DENIED));
+        assert!(windows_pid_open_error_alive(ERROR_NOT_ENOUGH_MEMORY));
+        assert!(windows_pid_open_error_alive(0));
+        assert!(!windows_pid_open_error_alive(ERROR_INVALID_PARAMETER));
+        assert!(!pid_alive(0));
     }
 
     #[test]

@@ -3073,6 +3073,9 @@ pub struct HostCapacity {
     /// Accelerators.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub accelerators: Vec<String>,
+    /// unprobed/probing/reported/unknown; empty metadata is not a GPU count.
+    #[serde(default)]
+    pub accelerator_inventory_state: String,
     /// It is draining (takes no new Spaces).
     #[serde(default)]
     pub draining: bool,
@@ -3104,6 +3107,7 @@ impl HostCapacity {
             snapshot_abis: n.snapshot_abis.clone(),
             arch: n.arch.clone(),
             accelerators: n.accelerators.clone(),
+            accelerator_inventory_state: n.accelerator_inventory_state.clone(),
             draining: n.draining,
         }
     }
@@ -3131,6 +3135,7 @@ impl HostCapacity {
             snapshot_abis: self.snapshot_abis.clone(),
             arch: self.arch.clone(),
             accelerators: self.accelerators.clone(),
+            accelerator_inventory_state: self.accelerator_inventory_state.clone(),
             draining: self.draining,
             ..Default::default()
         }

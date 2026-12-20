@@ -732,6 +732,296 @@ impl Discovery {
     }
 }
 
+/// The existing daemon's address for a stop request. `None` proves absence;
+/// unreadable records, unknown connect failures and live/starting writers fail
+/// without removing records or falling back to an embedded runtime.
+#[cfg(feature = "client")]
+pub fn daemon_stop_address(home: &std::path::Path) -> Result<Option<client::DaemonAddress>> {
+    use std::io::ErrorKind;
+
+    fn uncertain(detail: impl std::fmt::Display) -> Error {
+        Error::Internal(format!("cannot establish daemon state for stop: {detail}"))
+    }
+    fn record(path: &std::path::Path) -> Result<Option<Vec<u8>>> {
+        match std::fs::symlink_metadata(path) {
+            Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(uncertain(e)),
+            Ok(m) if m.file_type().is_file() => std::fs::read(path).map(Some).map_err(uncertain),
+            Ok(_) => Err(uncertain("daemon record is not a regular file")),
+        }
+    }
+    #[cfg(unix)]
+    fn socket(path: &std::path::Path) -> Result<bool> {
+        use std::os::unix::fs::{FileTypeExt, MetadataExt};
+        let before = match std::fs::symlink_metadata(path) {
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(false),
+            Err(e) => return Err(uncertain(e)),
+            Ok(m) if m.file_type().is_socket() => m,
+            Ok(_) => return Err(uncertain("daemon endpoint is not a socket")),
+        };
+        match std::os::unix::net::UnixStream::connect(path) {
+            Ok(_) => Ok(true),
+            Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::ConnectionRefused) => {
+                let after = std::fs::symlink_metadata(path).map_err(uncertain)?;
+                if after.file_type().is_socket()
+                    && before.dev() == after.dev()
+                    && before.ino() == after.ino()
+                {
+                    Ok(false)
+                } else {
+                    Err(uncertain("daemon socket changed during query"))
+                }
+            }
+            Err(e) => Err(uncertain(e)),
+        }
+    }
+    fn loopback(url: &str) -> Result<bool> {
+        let address = url::Url::parse(url)
+            .ok()
+            .filter(|u| u.scheme() == "http")
+            .and_then(|u| {
+                let ip: std::net::IpAddr = u.host_str()?.trim_matches(['[', ']']).parse().ok()?;
+                ip.is_loopback()
+                    .then_some(std::net::SocketAddr::new(ip, u.port_or_known_default()?))
+            })
+            .ok_or_else(|| uncertain("daemon address is not HTTP loopback"))?;
+        match std::net::TcpStream::connect_timeout(&address, std::time::Duration::from_millis(500))
+        {
+            Ok(_) => Ok(true),
+            Err(e) if e.kind() == ErrorKind::ConnectionRefused => Ok(false),
+            Err(e) => Err(uncertain(e)),
+        }
+    }
+
+    // Keep an existing unheld instance lock for the whole observation. Never
+    // create, truncate, rewrite or delete it merely to establish absence.
+    let lock_path = home.join("daemon.lock");
+    let mut lock_held = false;
+    let _lock = match std::fs::symlink_metadata(&lock_path) {
+        Err(e) if e.kind() == ErrorKind::NotFound => None,
+        Err(e) => return Err(uncertain(e)),
+        Ok(m) if m.file_type().is_file() => {
+            let file = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&lock_path)
+                .map_err(uncertain)?;
+            match file.try_lock() {
+                Ok(()) => {}
+                Err(std::fs::TryLockError::WouldBlock) => lock_held = true,
+                Err(std::fs::TryLockError::Error(e)) => return Err(uncertain(e)),
+            }
+            Some(file)
+        }
+        Ok(_) => return Err(uncertain("daemon lock is not a regular file")),
+    };
+    let starting = record(&home.join("daemon.starting"))?
+        .map(|bytes| {
+            std::str::from_utf8(&bytes)
+                .ok()
+                .and_then(|s| s.trim().parse::<u32>().ok())
+                .filter(|pid| *pid != 0)
+                .ok_or_else(|| uncertain("invalid daemon starting record"))
+        })
+        .transpose()?;
+    let discovery: Option<Discovery> = record(&home.join("daemon.json"))?
+        .map(|bytes| serde_json::from_slice(&bytes).map_err(uncertain))
+        .transpose()?;
+    if let Some(d) = &discovery {
+        if d.pid == 0 {
+            return Err(uncertain("invalid daemon discovery PID"));
+        }
+        if d.socket_path.as_deref() == Some("") {
+            return Err(uncertain("empty daemon socket address"));
+        }
+        #[cfg(not(unix))]
+        if d.loopback_url.is_none() {
+            return Err(uncertain("daemon discovery has no supported endpoint"));
+        }
+        #[cfg(unix)]
+        if let Some(path) = &d.socket_path
+            && socket(std::path::Path::new(path))?
+        {
+            return Ok(Some(client::DaemonAddress::Socket(path.into())));
+        }
+        if let Some(url) = &d.loopback_url {
+            let token = d
+                .token
+                .as_ref()
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| uncertain("daemon loopback token is missing"))?;
+            if loopback(url)? {
+                return Ok(Some(client::DaemonAddress::Url {
+                    url: url.clone(),
+                    token: token.clone(),
+                }));
+            }
+        }
+        if d.socket_path.is_none() && d.loopback_url.is_none() {
+            return Err(uncertain("daemon discovery has no endpoint"));
+        }
+    }
+    #[cfg(unix)]
+    if socket(&home.join("cua.sock"))? {
+        return Ok(Some(client::DaemonAddress::Socket(home.join("cua.sock"))));
+    }
+    #[cfg(not(unix))]
+    match std::fs::symlink_metadata(home.join("cua.sock")) {
+        Err(e) if e.kind() == ErrorKind::NotFound => {}
+        Err(e) => return Err(uncertain(e)),
+        Ok(_) => return Err(uncertain("unrecognized daemon socket record")),
+    }
+    if lock_held
+        || starting.is_some_and(pid_alive)
+        || discovery.as_ref().is_some_and(|d| pid_alive(d.pid))
+    {
+        return Err(uncertain(
+            "daemon process or instance lock remains live or unconfirmed",
+        ));
+    }
+    Ok(None)
+}
+
+#[cfg(all(test, feature = "client"))]
+mod daemon_stop_tests {
+    use super::*;
+
+    fn discovery(home: &std::path::Path, address: std::net::SocketAddr) -> Vec<u8> {
+        let bytes = serde_json::to_vec(&Discovery {
+            pid: std::process::id(),
+            socket_path: None,
+            loopback_url: Some(format!("http://{address}")),
+            token: Some("private-test-token".into()),
+            version: "test".into(),
+        })
+        .unwrap();
+        std::fs::write(home.join("daemon.json"), &bytes).unwrap();
+        bytes
+    }
+
+    #[test]
+    fn fresh_home_proves_absence_without_creating_anything() {
+        let home = tempfile::tempdir().unwrap();
+        assert_eq!(daemon_stop_address(home.path()).unwrap(), None);
+        assert_eq!(std::fs::read_dir(home.path()).unwrap().count(), 0);
+        let missing = home.path().join("not-created");
+        assert_eq!(daemon_stop_address(&missing).unwrap(), None);
+        assert!(!missing.exists());
+    }
+
+    #[test]
+    fn stopped_instance_lock_is_preserved_byte_for_byte() {
+        let home = tempfile::tempdir().unwrap();
+        let path = home.path().join("daemon.lock");
+        std::fs::write(&path, "previous daemon PID\n").unwrap();
+        assert_eq!(daemon_stop_address(home.path()).unwrap(), None);
+        assert_eq!(
+            std::fs::read_to_string(path).unwrap(),
+            "previous daemon PID\n"
+        );
+    }
+
+    #[test]
+    fn real_listening_endpoint_retains_the_authenticated_address() {
+        let home = tempfile::tempdir().unwrap();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let before = discovery(home.path(), address);
+        assert_eq!(
+            daemon_stop_address(home.path()).unwrap(),
+            Some(client::DaemonAddress::Url {
+                url: format!("http://{address}"),
+                token: "private-test-token".into(),
+            })
+        );
+        assert_eq!(
+            std::fs::read(home.path().join("daemon.json")).unwrap(),
+            before
+        );
+    }
+
+    #[test]
+    fn live_pid_without_listener_is_uncertain_and_keeps_its_record() {
+        let home = tempfile::tempdir().unwrap();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        drop(listener);
+        let before = discovery(home.path(), address);
+        assert!(daemon_stop_address(home.path()).is_err());
+        assert!(pid_alive(std::process::id()));
+        assert_eq!(
+            std::fs::read(home.path().join("daemon.json")).unwrap(),
+            before
+        );
+    }
+
+    #[test]
+    fn held_instance_lock_and_live_starting_marker_refuse_absence() {
+        let home = tempfile::tempdir().unwrap();
+        let lock =
+            InstanceLock::acquire(&home.path().join("daemon.lock"), std::time::Duration::ZERO)
+                .unwrap();
+        let before = std::fs::read(home.path().join("daemon.lock")).unwrap();
+        assert!(daemon_stop_address(home.path()).is_err());
+        assert_eq!(
+            std::fs::read(home.path().join("daemon.lock")).unwrap(),
+            before
+        );
+        drop(lock);
+        let starting = std::process::id().to_string();
+        std::fs::write(home.path().join("daemon.starting"), &starting).unwrap();
+        assert!(daemon_stop_address(home.path()).is_err());
+        assert_eq!(
+            std::fs::read_to_string(home.path().join("daemon.starting")).unwrap(),
+            starting
+        );
+    }
+
+    #[test]
+    fn malformed_records_are_errors_and_remain_untouched() {
+        for name in ["daemon.json", "daemon.starting"] {
+            let home = tempfile::tempdir().unwrap();
+            let before = b"not a daemon record";
+            std::fs::write(home.path().join(name), before).unwrap();
+            assert!(daemon_stop_address(home.path()).is_err());
+            assert_eq!(std::fs::read(home.path().join(name)).unwrap(), before);
+        }
+    }
+
+    #[test]
+    fn denied_lock_access_is_not_absence_and_preserves_files() {
+        let home = tempfile::tempdir().unwrap();
+        let path = home.path().join("daemon.lock");
+        std::fs::write(&path, b"private lock evidence").unwrap();
+        let original = std::fs::metadata(&path).unwrap().permissions();
+        let mut denied = original.clone();
+        denied.set_readonly(true);
+        std::fs::set_permissions(&path, denied).unwrap();
+        let result = daemon_stop_address(home.path());
+        std::fs::set_permissions(&path, original).unwrap();
+        assert!(result.is_err());
+        assert_eq!(std::fs::read(path).unwrap(), b"private lock evidence");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn socket_listener_is_present_and_a_non_socket_is_uncertain() {
+        let home = tempfile::tempdir().unwrap();
+        let path = home.path().join("cua.sock");
+        let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
+        assert_eq!(
+            daemon_stop_address(home.path()).unwrap(),
+            Some(client::DaemonAddress::Socket(path.clone()))
+        );
+        drop(listener);
+        assert_eq!(daemon_stop_address(home.path()).unwrap(), None);
+        std::fs::remove_file(&path).unwrap();
+        std::fs::write(&path, b"uncertain endpoint").unwrap();
+        assert!(daemon_stop_address(home.path()).is_err());
+        assert_eq!(std::fs::read(path).unwrap(), b"uncertain endpoint");
+    }
+}
+
 /// Whether `pid` is a live process.
 pub fn pid_alive(pid: u32) -> bool {
     pid != 0 && cua_vmm::host::pid_alive(pid)
@@ -752,8 +1042,8 @@ fn is_daemon_command(command: &str) -> bool {
         .is_some_and(|n| matches!(n, "cua" | "cua-spaces-cli"))
 }
 
-/// Whether the live process `pid` is a cua daemon (by its command line),
-/// so a pid read earlier was not reused by another program.
+/// Whether a process's command line resembles a cua daemon. Diagnostic only:
+/// a command line and a numeric PID never authorize signalling a process.
 #[cfg(unix)]
 pub fn is_daemon_process(pid: u32) -> bool {
     std::process::Command::new("ps")
@@ -763,11 +1053,10 @@ pub fn is_daemon_process(pid: u32) -> bool {
         .is_ok_and(|o| o.status.success() && is_daemon_command(&String::from_utf8_lossy(&o.stdout)))
 }
 
-/// Ends the cua daemon process `pid` that did not exit when asked: SIGTERM,
-/// then SIGKILL, waiting up to `grace` after each. A daemon that closed
-/// its listeners on `Shutdown` but never exited kept holding the Keyvault
-/// socket after an app update (trycua/cua#4950). Never signals this
-/// process or one that is not a cua daemon. Returns whether `pid` is gone.
+/// Waits for a daemon already asked through authenticated Shutdown to exit.
+/// A persisted PID is never signalled, even when its command line resembles
+/// a daemon. A live or reused PID returns false so callers preserve state and
+/// report unconfirmed cleanup instead of ending an unrelated host process.
 /// Blocking; call it off the async runtime.
 #[cfg(unix)]
 pub fn terminate_daemon(pid: u32, grace: std::time::Duration) -> bool {
@@ -777,19 +1066,12 @@ pub fn terminate_daemon(pid: u32, grace: std::time::Duration) -> bool {
     if !pid_alive(pid) {
         return true;
     }
-    if !is_daemon_process(pid) {
-        return false;
-    }
-    for signal in [libc::SIGTERM, libc::SIGKILL] {
-        // SAFETY: plain kill(2) on a positive pid checked above.
-        unsafe { libc::kill(pid as libc::pid_t, signal) };
-        let deadline = std::time::Instant::now() + grace;
-        while std::time::Instant::now() < deadline {
-            if !pid_alive(pid) {
-                return true;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(50));
+    let deadline = std::time::Instant::now() + grace;
+    while std::time::Instant::now() < deadline {
+        if !pid_alive(pid) {
+            return true;
         }
+        std::thread::sleep(std::time::Duration::from_millis(50));
     }
     !pid_alive(pid)
 }
@@ -955,61 +1237,74 @@ mod tests {
         assert!(!is_daemon_command(""));
     }
 
-    /// A process that looks like a daemon and ignores SIGTERM, as the
-    /// daemon that never exited after `Shutdown` did (#4950); reaped by a
-    /// thread so a killed one does not linger as a zombie.
     #[cfg(unix)]
-    fn stubborn_daemon(dir: &std::path::Path) -> (u32, std::sync::mpsc::Receiver<()>) {
+    struct OwnedChild(std::process::Child);
+
+    #[cfg(unix)]
+    impl Drop for OwnedChild {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    /// A harmless lookalike, held through its actual unreaped Child. The
+    /// fixture cleans up only its own handle; no detached descendants exist.
+    #[cfg(unix)]
+    fn daemon_lookalike(dir: &std::path::Path) -> OwnedChild {
         use std::os::unix::fs::PermissionsExt;
         let exe = dir.join("cua");
-        std::fs::write(&exe, "#!/bin/sh\ntrap '' TERM\nwhile :; do sleep 1; done\n").unwrap();
+        std::fs::write(&exe, "#!/bin/sh\nread ignored\n").unwrap();
         std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let mut child = std::process::Command::new(&exe)
+        let child = std::process::Command::new(&exe)
             .args(["daemon", "start", "--foreground"])
+            .stdin(std::process::Stdio::piped())
             .spawn()
             .unwrap();
-        let pid = child.id();
-        let (tx, rx) = std::sync::mpsc::channel();
-        std::thread::spawn(move || {
-            let _ = child.wait();
-            let _ = tx.send(());
-        });
-        // Until the shell has set its trap.
-        std::thread::sleep(std::time::Duration::from_millis(300));
-        (pid, rx)
+        OwnedChild(child)
     }
 
     #[cfg(unix)]
     #[test]
-    fn a_daemon_that_ignores_sigterm_is_killed() {
+    fn an_unconfirmed_daemon_lookalike_is_never_signalled() {
         let dir = tempfile::tempdir().unwrap();
-        let (pid, exited) = stubborn_daemon(dir.path());
+        let mut child = daemon_lookalike(dir.path());
+        let pid = child.0.id();
         assert!(is_daemon_process(pid));
-        assert!(terminate_daemon(pid, std::time::Duration::from_secs(2)));
-        exited
-            .recv_timeout(std::time::Duration::from_secs(5))
-            .expect("the stubborn daemon exited");
+        assert!(!terminate_daemon(
+            pid,
+            std::time::Duration::from_millis(100)
+        ));
+        assert!(
+            child.0.try_wait().unwrap().is_none(),
+            "lookalike Child survives"
+        );
+        // A completed authenticated shutdown is still accepted: EOF asks
+        // our fixture to exit, and only its real handle reaps it.
+        drop(child.0.stdin.take());
+        child.0.wait().unwrap();
+        assert!(terminate_daemon(pid, std::time::Duration::from_millis(100)));
     }
 
     #[cfg(unix)]
     #[test]
     fn terminate_never_signals_another_program() {
-        let mut other = std::process::Command::new("sleep")
-            .arg("30")
-            .spawn()
-            .unwrap();
-        assert!(!is_daemon_process(other.id()));
+        let mut other = OwnedChild(
+            std::process::Command::new("sleep")
+                .arg("30")
+                .spawn()
+                .unwrap(),
+        );
+        assert!(!is_daemon_process(other.0.id()));
         assert!(!terminate_daemon(
-            other.id(),
+            other.0.id(),
             std::time::Duration::from_millis(100)
         ));
-        assert!(other.try_wait().unwrap().is_none(), "left running");
+        assert!(other.0.try_wait().unwrap().is_none(), "left running");
         assert!(!terminate_daemon(
             std::process::id(),
             std::time::Duration::from_millis(100)
         ));
-        other.kill().unwrap();
-        other.wait().unwrap();
     }
 
     #[cfg(unix)]

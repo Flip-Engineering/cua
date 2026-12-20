@@ -18,6 +18,7 @@ pub mod disk_arch;
 pub mod export;
 pub mod firmware;
 pub mod img;
+pub mod process_identity;
 pub mod qmp;
 pub mod snapshot;
 
@@ -216,6 +217,10 @@ pub struct QemuState {
     pub vnc_password: Option<String>,
     #[serde(default)]
     pub pid: Option<u32>,
+    /// Native process birth identity. Legacy live PIDs remain unconfirmed;
+    /// they can only be controlled through a private, disk-proven QMP peer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub process_birth: Option<process_identity::ProcessBirth>,
     #[serde(default)]
     pub accel: String,
     #[serde(default)]
@@ -337,7 +342,7 @@ fn refuse_tpm(st: &QemuState, what: &str) -> Result<()> {
 }
 
 /// What `qemu` (a `qemu-system-*` binary) offers for virgl on this host:
-/// its GL device and headless EGL display, and a DRM render node. Nothing is
+/// its GL device and headless EGL display, and an accessible DRM render node. Nothing is
 /// probed off Linux (no macOS QEMU build has a headless GL display).
 pub async fn virgl_host(qemu: &std::path::Path) -> crate::gpu::VirglHost {
     if std::env::consts::OS != "linux" {
@@ -361,19 +366,188 @@ pub async fn virgl_host(qemu: &std::path::Path) -> crate::gpu::VirglHost {
             }
         }
     };
-    let render_node = std::fs::read_dir("/dev/dri").ok().and_then(|rd| {
-        let mut nodes: Vec<String> = rd
-            .flatten()
-            .map(|e| e.path().display().to_string())
-            .filter(|p| p.contains("renderD"))
-            .collect();
-        nodes.sort();
-        nodes.into_iter().next()
-    });
+    let (render_node, render_node_error) = find_render_node();
     crate::gpu::VirglHost {
         gl_device: help("-device").await.contains("virtio-gpu-gl-pci"),
         egl_headless: help("-display").await.contains("egl-headless"),
         render_node,
+        render_node_error,
+    }
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn is_render_node_name(name: &std::ffi::OsStr) -> bool {
+    name.to_str()
+        .and_then(|name| name.strip_prefix("renderD"))
+        .is_some_and(|digits| !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()))
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn select_render_node(
+    mut nodes: Vec<PathBuf>,
+    mut uncertain: bool,
+    mut accessible: impl FnMut(&Path) -> std::io::Result<bool>,
+) -> (Option<String>, Option<String>) {
+    nodes.sort();
+    let present = !nodes.is_empty();
+    for node in nodes {
+        match accessible(&node) {
+            Ok(true) => return (Some(node.display().to_string()), None),
+            Ok(false) => (),
+            Err(_) => uncertain = true,
+        }
+    }
+    let reason = if uncertain {
+        "Could not verify current-user read/write access to GPU render nodes"
+    } else if present {
+        "GPU render nodes exist, but the current user has no read/write access"
+    } else {
+        "No GPU render node character device (/dev/dri/renderD<digits>)"
+    };
+    (None, Some(reason.into()))
+}
+
+#[cfg(target_os = "linux")]
+fn find_render_node() -> (Option<String>, Option<String>) {
+    scan_render_nodes(Path::new("/dev/dri"))
+}
+
+#[cfg(target_os = "linux")]
+fn scan_render_nodes(directory: &Path) -> (Option<String>, Option<String>) {
+    use std::os::unix::fs::FileTypeExt;
+    let mut uncertain = false;
+    let mut nodes = Vec::new();
+    match std::fs::read_dir(directory) {
+        Ok(entries) => {
+            for entry in entries {
+                match entry {
+                    Ok(entry) if is_render_node_name(&entry.file_name()) => {
+                        // file_type does not follow symlinks or open the device.
+                        match entry.file_type() {
+                            Ok(kind) if kind.is_char_device() => nodes.push(entry.path()),
+                            Ok(_) => (),
+                            Err(_) => uncertain = true,
+                        }
+                    }
+                    Ok(_) => (),
+                    Err(_) => uncertain = true,
+                }
+            }
+        }
+        Err(error) => uncertain = error.kind() != std::io::ErrorKind::NotFound,
+    }
+    select_render_node(nodes, uncertain, render_node_access)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn find_render_node() -> (Option<String>, Option<String>) {
+    (None, None)
+}
+
+#[cfg(target_os = "linux")]
+fn render_node_access(path: &Path) -> std::io::Result<bool> {
+    use std::os::unix::ffi::OsStrExt;
+    let path = std::ffi::CString::new(path.as_os_str().as_bytes())
+        .map_err(|_| std::io::Error::from(std::io::ErrorKind::InvalidInput))?;
+    // Ask the kernel about effective UID/groups and ACLs. Calling faccessat2
+    // directly avoids libc's older fallback, which may open an O_PATH handle.
+    // There is deliberately no device-open fallback on older kernels.
+    let result = unsafe {
+        libc::syscall(
+            libc::SYS_faccessat2,
+            libc::AT_FDCWD,
+            path.as_ptr(),
+            libc::R_OK | libc::W_OK,
+            libc::AT_EACCESS | libc::AT_SYMLINK_NOFOLLOW,
+        )
+    };
+    if result == 0 {
+        return Ok(true);
+    }
+    let error = std::io::Error::last_os_error();
+    match error.raw_os_error() {
+        Some(libc::EACCES | libc::EPERM | libc::EROFS) => Ok(false),
+        _ => Err(error),
+    }
+}
+
+#[cfg(test)]
+mod render_node_tests {
+    use super::*;
+
+    #[test]
+    fn render_node_names_are_exact() {
+        for name in ["renderD0", "renderD128", "renderD999"] {
+            assert!(is_render_node_name(name.as_ref()));
+        }
+        for name in [
+            "renderD",
+            "renderD128.bak",
+            "xrenderD128",
+            "renderD-1",
+            "renderD１２８",
+            "card0",
+        ] {
+            assert!(!is_render_node_name(name.as_ref()), "{name}");
+        }
+    }
+
+    #[test]
+    fn selects_accessible_node_after_denied_node() {
+        let nodes = vec![
+            PathBuf::from("/dev/dri/renderD129"),
+            PathBuf::from("/dev/dri/renderD128"),
+        ];
+        let (node, reason) =
+            select_render_node(nodes, false, |path| Ok(path.ends_with("renderD129")));
+        assert_eq!(node.as_deref(), Some("/dev/dri/renderD129"));
+        assert!(reason.is_none());
+    }
+
+    #[test]
+    fn missing_denied_and_unknown_access_are_distinct() {
+        let nodes = || vec![PathBuf::from("/dev/dri/renderD128")];
+        let (node, denied) = select_render_node(nodes(), false, |_| Ok(false));
+        assert!(node.is_none());
+        assert!(denied.unwrap().contains("no read/write access"));
+        let (_, missing) = select_render_node(Vec::new(), false, |_| unreachable!());
+        assert!(
+            missing
+                .unwrap()
+                .contains("No GPU render node character device")
+        );
+        let (_, unknown) = select_render_node(nodes(), false, |_| {
+            Err(std::io::ErrorKind::Unsupported.into())
+        });
+        assert!(unknown.unwrap().contains("Could not verify"));
+        let (_, unreadable) = select_render_node(Vec::new(), true, |_| unreachable!());
+        assert!(unreadable.unwrap().contains("Could not verify"));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn render_node_scan_rejects_regular_files_and_symlinks_without_opening_devices() {
+        let directory = tempfile::tempdir().unwrap();
+        std::fs::write(directory.path().join("renderD128"), b"ordinary file").unwrap();
+        std::os::unix::fs::symlink("/dev/null", directory.path().join("renderD129")).unwrap();
+        let (node, reason) = scan_render_nodes(directory.path());
+        assert!(node.is_none());
+        assert!(
+            reason
+                .unwrap()
+                .contains("No GPU render node character device")
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn permission_query_uses_effective_kernel_access_and_fails_closed() {
+        // Only ordinary files: this test never queries or opens a GPU device.
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("ordinary-file");
+        std::fs::write(&path, b"test").unwrap();
+        assert!(render_node_access(&path).unwrap());
+        assert!(render_node_access(&directory.path().join("absent")).is_err());
     }
 }
 
@@ -541,7 +715,8 @@ impl QemuRuntime {
     }
 
     fn is_running(st: &QemuState) -> bool {
-        st.pid.is_some_and(host::pid_alive)
+        process_identity::ownership(st.pid, st.process_birth.as_ref())
+            != process_identity::Ownership::Gone
     }
 
     fn status_of(st: &QemuState) -> Status {
@@ -799,6 +974,7 @@ impl QemuRuntime {
                 qmp_socket: None,
                 vnc_password: None,
                 pid: None,
+                process_birth: None,
                 accel: String::new(),
                 ssh: spec_like.ssh.clone(),
                 restrict_network: spec_like.restrict_network,
@@ -1082,13 +1258,9 @@ impl QemuRuntime {
                         sandbox = %st.name,
                         "KVM did not start a vCPU (QEMU stopped answering QMP; see `dmesg` for kvm errors), so retrying under slow TCG emulation"
                     );
-                    if let Some(pid) = st.pid {
-                        let _ = host::run("kill", &["-9", &pid.to_string()]).await;
-                        if !Self::wait_exit(pid, Duration::from_secs(5)).await {
-                            return Err(e);
-                        }
-                    }
-                    st.pid = None;
+                    // A stalled monitor does not authorize signalling a saved
+                    // numeric PID. Stop through the same private disk proof.
+                    self.force_stop(st, Duration::ZERO).await?;
                     return self.launch_once(st, spec, boot, persist, true).await;
                 }
                 other => return other,
@@ -1307,6 +1479,9 @@ impl QemuRuntime {
         let log_path = dir.join("qemu.log");
         st.netns = false;
         st.pasta_pid = None;
+        // No PID from a previous failed attempt describes this new launch.
+        st.pid = None;
+        st.process_birth = None;
         #[cfg(unix)]
         {
             // In its namespace: pasta runs the script that installs the
@@ -1346,15 +1521,16 @@ impl QemuRuntime {
                 (program.clone(), args.clone(), log_path.clone(), dir.clone());
             let (record2, tpm_dir2) = (record.clone(), tpm_dir.clone());
             let (record3, tpm_dir3) = (record.clone(), tpm_dir.clone());
+            let pending_state = st.clone();
             let create = async move {
-                let mut command = tokio::process::Command::new("/bin/sh");
+                let mut command = launch_shell();
                 if let (Some((swtpm, tpm_dir)), Some(record)) = (&tpm_env, &record2) {
                     command
                         .env("CUA_SWTPM", swtpm)
                         .env("CUA_TPM_DIR", tpm_dir)
                         .env("CUA_TPM_RECORD", record);
                 }
-                let out = command
+                command
                     .arg("-c")
                     .arg(if tpm_env.is_some() {
                         TPM_LAUNCH
@@ -1365,8 +1541,12 @@ impl QemuRuntime {
                     .args(&args2)
                     .env("CUA_QEMU_LOG", &log2)
                     .current_dir(&dir2)
-                    .output()
-                    .await;
+                    .stdout(std::process::Stdio::piped())
+                    .stderr(std::process::Stdio::piped());
+                let mut pending = PendingLaunchRecord::new(&dir2, &pending_state)?;
+                let child = command.spawn()?;
+                pending.spawned = true;
+                let out = child.wait_with_output().await;
                 let failed = match out {
                     Ok(out) => match String::from_utf8_lossy(&out.stdout).trim().parse::<u32>() {
                         Ok(pid) => return Ok::<u32, VmmError>(pid),
@@ -1383,9 +1563,10 @@ impl QemuRuntime {
                 Err(failed)
             };
             let owner2 = owner.clone();
+            let cleanup_state = st.clone();
             let undo = move |pid: u32| async move {
                 let _owner = owner2;
-                end_launched(pid).await;
+                end_launched(cleanup_state, pid).await;
                 if let Some(record) = &record3 {
                     let _ = end_record(record, &tpm_dir3).await;
                 }
@@ -1405,14 +1586,20 @@ impl QemuRuntime {
             debug_assert!(netns_rules.is_none());
             let _ = &record; // TPM VMs are refused above off Unix.
             let log = std::fs::File::create(&log_path)?;
+            let stdout = log.try_clone()?;
+            let mut pending = PendingLaunchRecord::new(&dir, st)?;
             let child = std::process::Command::new(&bin)
                 .args(&argv)
-                .stdout(log.try_clone()?)
+                .stdout(stdout)
                 .stderr(log)
                 .spawn()?;
+            pending.spawned = true;
             launch_guard.pid = Some(child.id());
             st.pid = Some(child.id());
         }
+        st.process_birth = st.pid.and_then(process_identity::birth);
+        launch_guard.state = Some(st.clone());
+        host::write_private(&launch_record_path(st), &serde_json::to_vec_pretty(st)?)?;
         if persist {
             self.save(st)?;
         }
@@ -1430,13 +1617,16 @@ impl QemuRuntime {
                     ),
                 });
             }
-            match QmpClient::connect(&qmp_addr(st)?).await {
+            match QmpClient::connect_launched(&qmp_addr(st)?, pid, st.process_birth.as_ref()).await
+            {
                 Ok(q) => {
                     if st.netns {
                         // QEMU is pasta's child: that is the VM's process.
                         st.pid = Some(netns_child(pid).ok_or_else(|| {
                             VmmError::other("cannot find the QEMU process under pasta")
                         })?);
+                        st.process_birth = st.pid.and_then(process_identity::birth);
+                        launch_guard.state = Some(st.clone());
                         if persist {
                             self.save(st)?;
                         }
@@ -1528,7 +1718,64 @@ impl QemuRuntime {
                 "sandbox '{name}' is not running"
             )));
         }
-        QmpClient::connect(&qmp_addr(&st)?).await
+        Self::owned_qmp(&st).await.map(|(q, _, _)| q)
+    }
+
+    /// Connect once, prove this exact IPC peer owns the writable guest disk,
+    /// then retain that same connection for every authorized command.
+    async fn owned_qmp(st: &QemuState) -> Result<(QmpClient, u32, process_identity::ProcessBirth)> {
+        let addr = st.qmp_socket.as_deref().ok_or_else(|| {
+            VmmError::invalid("legacy TCP QMP cannot authorize VM control; private QMP required")
+        })?;
+        #[cfg(unix)]
+        let endpoint = process_identity::endpoint_identity(addr).ok_or_else(|| {
+            VmmError::invalid("QMP endpoint is not a current-owner private Unix socket")
+        })?;
+        #[cfg(windows)]
+        if !addr.starts_with("pipe:") {
+            return Err(VmmError::invalid("private QMP pipe required"));
+        }
+        let mut q = QmpClient::connect(addr).await?;
+        let peer = q
+            .peer_pid
+            .ok_or_else(|| VmmError::invalid("cannot identify private QMP peer"))?;
+        let birth = process_identity::birth(peer)
+            .ok_or_else(|| VmmError::invalid("cannot confirm private QMP peer birth identity"))?;
+        let blocks = q.execute("query-block", None).await?;
+        let owned = blocks.as_array().is_some_and(|rows| {
+            rows.iter().any(|row| {
+                // disk0 is the writable system disk, not a backing file, ISO or
+                // another attached device. Compare actual opened file identities.
+                row.get("device").and_then(serde_json::Value::as_str) == Some("disk0")
+                    && row
+                        .pointer("/inserted/ro")
+                        .and_then(serde_json::Value::as_bool)
+                        == Some(false)
+                    && row
+                        .pointer("/inserted/image/filename")
+                        .and_then(serde_json::Value::as_str)
+                        .is_some_and(|path| process_identity::same_file(Path::new(path), &st.disk))
+            })
+        });
+        if !owned {
+            return Err(VmmError::invalid(
+                "private QMP peer does not own this VM's writable disk",
+            ));
+        }
+        #[cfg(unix)]
+        if process_identity::endpoint_identity(addr).as_ref() != Some(&endpoint) {
+            return Err(VmmError::invalid(
+                "private QMP endpoint changed during ownership proof",
+            ));
+        }
+        if process_identity::ownership(Some(peer), Some(&birth))
+            != process_identity::Ownership::Matching
+        {
+            return Err(VmmError::invalid(
+                "private QMP peer changed during ownership proof",
+            ));
+        }
+        Ok((q, peer, birth))
     }
 
     /// Restore an internal snapshot taken by [`Runtime::checkpoint`] on a
@@ -1690,19 +1937,6 @@ impl QemuRuntime {
         Ok(out)
     }
 
-    async fn wait_exit(pid: u32, timeout: Duration) -> bool {
-        let deadline = tokio::time::Instant::now() + timeout;
-        while tokio::time::Instant::now() < deadline {
-            if !host::pid_alive(pid) {
-                return true;
-            }
-            // Short: a delete waits here, so the poll interval bounds how
-            // many VMs per second can be stopped.
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-        !host::pid_alive(pid)
-    }
-
     /// The directory a VM runs in (where its pidfiles and `tpm/` live). A
     /// checkpoint's or base's disk lives in a shared store, so those use
     /// their entry.
@@ -1734,10 +1968,9 @@ impl QemuRuntime {
             return Ok(());
         }
         let run = self.run_dir(st);
-        let tpm_dir = run.join("tpm");
         for record in tpm_records(&run)? {
             if let Some(pid) = record_pid(&record)?
-                && swtpm_state(pid, &record, &tpm_dir) != Tpm::Gone
+                && process_identity::observe(pid) != process_identity::Observation::Dead
             {
                 return Err(VmmError::invalid(format!(
                     "the TPM of '{}' is still running (swtpm {pid}); stop the VM first",
@@ -1749,58 +1982,132 @@ impl QemuRuntime {
     }
 
     async fn force_stop(&self, st: &mut QemuState, graceful: Duration) -> Result<()> {
-        // A stopped VM holds no memory, whatever it was still expected to
-        // grow to.
         self.release(&st.name);
-        let Some(pid) = st.pid.filter(|p| host::pid_alive(*p)) else {
-            st.pid = None;
-            self.drop_aliases(Some(&self.dir(&st.name)));
-            Self::end_netns(st);
-            return self.stop_tpm(st).await;
-        };
-        if !graceful.is_zero() {
-            let wait = if let Ok(mut q) = self.qmp(&st.name).await {
-                let _ = q.system_powerdown().await;
-                graceful
-            } else {
-                // No monitor to ask for a shutdown: SIGTERM is QEMU's clean
-                // quit, and waiting the whole grace for nothing helps no one.
-                host::signal(pid, "TERM");
-                Duration::from_secs(5)
-            };
-            if Self::wait_exit(pid, wait).await {
-                st.pid = None;
-                self.drop_aliases(Some(&self.dir(&st.name)));
-                Self::end_netns(st);
-                return self.stop_tpm(st).await;
+        let pending_launches = launch_records_present(&self.run_dir(st))?;
+        if pending_launches && (st.pid.is_none() || (st.netns && st.pid == st.pasta_pid)) {
+            return Err(VmmError::invalid(
+                "launch process identity is unconfirmed; launch record and VM files preserved",
+            ));
+        }
+        let gone = process_identity::ownership(st.pid, st.process_birth.as_ref())
+            == process_identity::Ownership::Gone;
+        // A dead or positively foreign PID is stale. Still refuse to delete
+        // if its recorded private endpoint accepts a live connection: a live
+        // writer must be proved and stopped first, regardless of saved PID.
+        if gone {
+            if let Some(addr) = st.qmp_socket.as_deref() {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::FileTypeExt;
+                    if let Some(path) = addr.strip_prefix("unix:") {
+                        match std::fs::symlink_metadata(path) {
+                            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                            Err(e) => return Err(e.into()),
+                            Ok(meta) => {
+                                if !meta.file_type().is_socket()
+                                    || process_identity::endpoint_identity(addr).is_none()
+                                {
+                                    return Err(VmmError::invalid(
+                                        "unconfirmed QMP endpoint; VM files preserved",
+                                    ));
+                                }
+                                match tokio::net::UnixStream::connect(path).await {
+                                    Err(e)
+                                        if matches!(
+                                            e.kind(),
+                                            std::io::ErrorKind::NotFound
+                                                | std::io::ErrorKind::ConnectionRefused
+                                        ) => {}
+                                    _ => {
+                                        return Err(VmmError::invalid(
+                                            "stale process record has a live or unreadable QMP endpoint; VM files preserved",
+                                        ));
+                                    }
+                                }
+                            }
+                        }
+                    } else {
+                        return Err(VmmError::invalid(
+                            "private QMP endpoint required; VM files preserved",
+                        ));
+                    }
+                }
+                #[cfg(windows)]
+                {
+                    let name = addr
+                        .strip_prefix("pipe:")
+                        .ok_or_else(|| VmmError::invalid("private QMP pipe required"))?;
+                    match tokio::net::windows::named_pipe::ClientOptions::new()
+                        .open(format!(r"\\.\pipe\{name}"))
+                    {
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                        _ => {
+                            return Err(VmmError::invalid(
+                                "stale process record has a live or unreadable QMP pipe; VM files preserved",
+                            ));
+                        }
+                    }
+                }
+            }
+        } else {
+            // No PID signals, including fallback signals. A stored PID and a
+            // stale socket path cannot authorize an action against a process.
+            let (mut q, peer, birth) = Self::owned_qmp(st).await?;
+            if !graceful.is_zero() {
+                q.system_powerdown().await?;
+                if Self::wait_owned_exit(peer, &birth, graceful).await {
+                    return self.finish_stopped(st).await;
+                }
+            }
+            // Use the already proven session, never reconnect before quit.
+            q.quit().await?;
+            if !Self::wait_owned_exit(peer, &birth, Duration::from_secs(5)).await {
+                return Err(VmmError::invalid(
+                    "owned QEMU has not confirmed exit; VM files preserved",
+                ));
             }
         }
-        let quit = match self.qmp(&st.name).await {
-            Ok(mut q) => q.quit().await.is_ok(),
-            Err(_) => false,
-        };
-        if !quit {
-            // No monitor to ask (its port is gone, or it never listened):
-            // QEMU quits cleanly on SIGTERM too.
-            host::signal(pid, "TERM");
-        }
-        if !Self::wait_exit(pid, Duration::from_secs(5)).await {
-            host::signal(pid, "KILL");
-            Self::wait_exit(pid, Duration::from_secs(5)).await;
-        }
-        st.pid = None;
-        self.drop_aliases(Some(&self.dir(&st.name)));
-        Self::end_netns(st);
-        self.stop_tpm(st).await
+        self.finish_stopped(st).await
     }
 
-    /// pasta exits with QEMU; one left behind (a VM killed with it) goes.
-    fn end_netns(st: &mut QemuState) {
-        if let Some(p) = st.pasta_pid.take()
-            && host::pid_alive(p)
-        {
-            host::signal(p, "TERM");
+    async fn wait_owned_exit(
+        pid: u32,
+        birth: &process_identity::ProcessBirth,
+        timeout: Duration,
+    ) -> bool {
+        let deadline = tokio::time::Instant::now() + timeout;
+        loop {
+            if process_identity::ownership(Some(pid), Some(birth))
+                == process_identity::Ownership::Gone
+            {
+                return true;
+            }
+            if tokio::time::Instant::now() >= deadline {
+                return false;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
         }
+    }
+
+    async fn finish_stopped(&self, st: &mut QemuState) -> Result<()> {
+        st.pid = None;
+        st.process_birth = None;
+        self.drop_aliases(Some(&self.dir(&st.name)));
+        Self::end_netns(st);
+        self.stop_tpm(st).await?;
+        let _ = std::fs::remove_file(launch_record_path(st));
+        if launch_records_present(&self.run_dir(st))? {
+            return Err(VmmError::invalid(
+                "other launch ownership remains unconfirmed; VM files preserved",
+            ));
+        }
+        Ok(())
+    }
+
+    /// A persisted pasta PID is not a signalling capability either. pasta
+    /// normally exits with its QEMU child; never signal a reused PID here.
+    fn end_netns(st: &mut QemuState) {
+        st.pasta_pid = None;
         st.netns = false;
     }
 }
@@ -2466,6 +2773,7 @@ impl Runtime for QemuRuntime {
             qmp_socket: None,
             vnc_password: None,
             pid: None,
+            process_birth: None,
             accel: String::new(),
             ssh: None,
             restrict_network: false,
@@ -2606,6 +2914,10 @@ impl Runtime for QemuRuntime {
         }
 
         if !Self::is_running(&st) {
+            // An old PID cannot authorize disk writes or replacing a live
+            // private monitor. Inconsistent live ownership fails before any
+            // seed, disk growth, endpoint replacement or new launch.
+            self.force_stop(&mut st, Duration::ZERO).await?;
             // Linux guests always get SSH access: the caller's, the one this
             // instance already has, or a managed per-instance key.
             let spec_owned;
@@ -2640,7 +2952,7 @@ impl Runtime for QemuRuntime {
             if let Some(snap) = st.restore_from.clone()
                 && let Err(e) = self.restore_memory(&mut st, spec, &snap).await
             {
-                let _ = self.force_stop(&mut st, Duration::ZERO).await;
+                self.force_stop(&mut st, Duration::ZERO).await?;
                 // No room on this host: the snapshot is fine.
                 if !snap.golden || matches!(e, VmmError::HostCapacity(_)) {
                     let _ = self.save(&st);
@@ -2675,8 +2987,8 @@ impl Runtime for QemuRuntime {
                     owner: Some(owner.clone()),
                 };
                 if let Err(e) = self.launch(&mut st, spec, boot, true).await {
-                    let _ = self.force_stop(&mut st, Duration::ZERO).await;
-                    let _ = self.save(&st);
+                    self.force_stop(&mut st, Duration::ZERO).await?;
+                    self.save(&st)?;
                     return Err(e);
                 }
                 st.last_start = Some("cold".into());
@@ -2892,6 +3204,7 @@ impl Runtime for QemuRuntime {
                 qmp_socket: None,
                 vnc_password: None,
                 pid: None,
+                process_birth: None,
                 snapshots: vec![],
                 paused: false,
                 seed_iso: None,
@@ -2975,6 +3288,7 @@ impl Runtime for QemuRuntime {
             qmp_socket: None,
             vnc_password: None,
             pid: None,
+            process_birth: None,
             snapshots: vec![],
             paused: false,
             seed_iso: None,
@@ -3029,6 +3343,7 @@ impl Runtime for QemuRuntime {
                 ssh,
                 ports: BTreeMap::new(),
                 pid: None,
+                process_birth: None,
                 qmp_port: None,
                 qmp_socket: None,
                 vnc_password: None,
@@ -3112,6 +3427,7 @@ impl Runtime for QemuRuntime {
             firmware,
             ports: BTreeMap::new(),
             pid: None,
+            process_birth: None,
             qmp_port: None,
             qmp_socket: None,
             vnc_password: None,
@@ -3323,6 +3639,15 @@ impl Runtime for QemuRuntime {
             .as_ref()
             .map(|s| Arc::new(SshExec::from_endpoint(s)) as Arc<dyn GuestExec>))
     }
+}
+
+#[cfg(unix)]
+fn launch_shell() -> tokio::process::Command {
+    let mut command = tokio::process::Command::new("/bin/sh");
+    // A hosted service may stop or restart while its VMs keep running.
+    // Its launchd/systemd process group must never include these writers.
+    command.process_group(0);
+    command
 }
 
 #[cfg(unix)]
@@ -4834,6 +5159,7 @@ mod tests {
 }
 
 /// What a recorded pid is.
+#[cfg(test)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Tpm {
     /// The swtpm of that record.
@@ -4845,6 +5171,7 @@ enum Tpm {
 }
 
 /// Whether `pid` is the swtpm launched with `record` for `tpm_dir`.
+#[cfg(test)]
 fn swtpm_state(pid: u32, record: &Path, tpm_dir: &Path) -> Tpm {
     if pid < 2 {
         return Tpm::Gone;
@@ -4886,12 +5213,14 @@ fn swtpm_state(pid: u32, record: &Path, tpm_dir: &Path) -> Tpm {
 /// Without argument boundaries the record and directory must be the last
 /// options, in the launch script's order, so no longer path (`tpm -backup`,
 /// `tpm backup`) can pass for it.
+#[cfg(test)]
 fn names_dir_text(cmd: &str, file: &str, dir: &str) -> bool {
     cmd.ends_with(&format!("--pid {file} --tpmstate {dir}"))
 }
 
 /// (is swtpm, is this launch's) from `ps` text: the program is the text
 /// before the `socket` subcommand.
+#[cfg(test)]
 fn text_identity(cmd: &str, file: &str, dir: &str) -> (bool, bool) {
     let exe = cmd.split_once(" socket ").map_or_else(
         || cmd.split_whitespace().next().unwrap_or_default(),
@@ -4940,34 +5269,79 @@ fn tpm_records(dir: &Path) -> Result<Vec<PathBuf>> {
 
 /// End the swtpm a record names: TERM, then KILL. The record is removed only
 /// once that swtpm is gone; otherwise it stays and this is an error.
-async fn end_record(record: &Path, tpm_dir: &Path) -> Result<()> {
+async fn end_record(record: &Path, _tpm_dir: &Path) -> Result<()> {
     let Some(pid) = record_pid(record)? else {
         return Ok(());
     };
-    for (sig, polls) in [("TERM", 20), ("KILL", 10)] {
-        if swtpm_state(pid, record, tpm_dir) != Tpm::Ours {
-            break;
-        }
-        host::signal(pid, sig);
-        for _ in 0..polls {
-            if swtpm_state(pid, record, tpm_dir) != Tpm::Ours {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(100)).await;
-        }
-    }
-    if swtpm_state(pid, record, tpm_dir) == Tpm::Gone {
-        let _ = std::fs::remove_file(record);
+    if process_identity::observe(pid) == process_identity::Observation::Dead {
+        std::fs::remove_file(record)?;
         return Ok(());
     }
     Err(VmmError::other(format!(
-        "the TPM of '{}' (swtpm {pid}) did not exit",
-        tpm_dir
-            .parent()
-            .and_then(Path::file_name)
-            .unwrap_or_default()
-            .to_string_lossy()
+        "TPM process ownership/exit is unconfirmed for {}; its record and VM files are preserved",
+        record.display()
     )))
+}
+
+/// One marker per private endpoint prevents late cleanup of an old launch
+/// from removing the ownership evidence of a concurrent retry.
+fn launch_record_path(st: &QemuState) -> PathBuf {
+    use sha2::{Digest, Sha256};
+    let id = format!(
+        "{:x}",
+        Sha256::digest(st.qmp_socket.as_deref().unwrap_or("unconfirmed").as_bytes())
+    );
+    st.disk
+        .parent()
+        .unwrap_or_else(|| Path::new("."))
+        .join(format!("launch-owner-{id}.json"))
+}
+
+fn launch_records_present(dir: &Path) -> Result<bool> {
+    let entries = match std::fs::read_dir(dir) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        value => value?,
+    };
+    for entry in entries {
+        let entry = entry?;
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if name.starts_with("launch-owner") && name.ends_with(".json") {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// A pre-spawn failure is positively known not to have created a process.
+/// Once spawn succeeds, retain the record across every uncertain outcome.
+struct PendingLaunchRecord {
+    path: PathBuf,
+    spawned: bool,
+}
+impl PendingLaunchRecord {
+    fn new(dir: &Path, st: &QemuState) -> Result<Self> {
+        let path = dir.join(
+            launch_record_path(st)
+                .file_name()
+                .expect("launch record filename"),
+        );
+        if let Err(e) = host::write_private(&path, &serde_json::to_vec_pretty(st)?) {
+            let _ = std::fs::remove_file(&path);
+            return Err(e.into());
+        }
+        Ok(Self {
+            path,
+            spawned: false,
+        })
+    }
+}
+impl Drop for PendingLaunchRecord {
+    fn drop(&mut self) {
+        if !self.spawned {
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
 }
 
 /// Ends the QEMU (and the TPM record) a start launched when the start does
@@ -4979,22 +5353,42 @@ struct LaunchGuard {
     armed: bool,
     /// The launched process, once known.
     pid: Option<u32>,
+    /// Captured launch context used only for private IPC/disk proof.
+    state: Option<QemuState>,
     /// The swtpm record and TPM directory of this launch.
     tpm: Option<(PathBuf, PathBuf)>,
     /// The VM's lock, kept until the clean-up has run.
     owner: Option<Owner>,
 }
 
-/// TERM, then KILL, a QEMU nobody will use.
-async fn end_launched(pid: u32) {
-    host::signal(pid, "TERM");
-    for _ in 0..20 {
-        if !host::pid_alive(pid) {
-            return;
-        }
-        tokio::time::sleep(Duration::from_millis(100)).await;
+/// A cancelled/failed launch is stopped only through its private monitor.
+/// Record uncertain cleanup durably so its disk is never silently discarded.
+async fn end_launched(mut st: QemuState, pid: u32) {
+    st.pid = Some(pid);
+    if st.process_birth.is_none() {
+        st.process_birth = process_identity::birth(pid);
     }
-    host::signal(pid, "KILL");
+    let record = Some(launch_record_path(&st));
+    if let Some(record) = &record {
+        let _ = host::write_private(record, &serde_json::to_vec_pretty(&st).unwrap_or_default());
+    }
+    let stopped = match QemuRuntime::owned_qmp(&st).await {
+        Ok((mut q, peer, birth)) => {
+            q.quit().await.is_ok()
+                && QemuRuntime::wait_owned_exit(peer, &birth, Duration::from_secs(5)).await
+        }
+        Err(_) => {
+            process_identity::ownership(st.pid, st.process_birth.as_ref())
+                == process_identity::Ownership::Gone
+        }
+    };
+    if stopped {
+        if let Some(record) = record {
+            let _ = std::fs::remove_file(record);
+        }
+    } else {
+        tracing::warn!(name = %st.name, "launch cleanup is unconfirmed; retained launch-owner.json and VM files");
+    }
 }
 
 impl LaunchGuard {
@@ -5002,6 +5396,7 @@ impl LaunchGuard {
         Self {
             armed: true,
             pid: None,
+            state: None,
             tpm: None,
             owner: None,
         }
@@ -5009,6 +5404,12 @@ impl LaunchGuard {
 
     fn disarm(&mut self) {
         self.armed = false;
+        if let Some(st) = &self.state {
+            if let Some(dir) = st.disk.parent() {
+                let _ = dir;
+                let _ = std::fs::remove_file(launch_record_path(st));
+            }
+        }
     }
 }
 
@@ -5017,11 +5418,16 @@ impl Drop for LaunchGuard {
         if !self.armed || (self.pid.is_none() && self.tpm.is_none()) {
             return;
         }
-        let (pid, tpm, owner) = (self.pid, self.tpm.take(), self.owner.take());
+        let (pid, state, tpm, owner) = (
+            self.pid,
+            self.state.take(),
+            self.tpm.take(),
+            self.owner.take(),
+        );
         crate::cleanup::spawn(async move {
             let _owner = owner;
-            if let Some(p) = pid {
-                end_launched(p).await;
+            if let (Some(p), Some(state)) = (pid, state) {
+                end_launched(state, p).await;
             }
             if let Some((r, d)) = tpm {
                 let _ = end_record(&r, &d).await;
@@ -5045,9 +5451,10 @@ mod launch_guard_tests {
         g.pid = Some(pid);
         drop(g);
         assert!(crate::cleanup::settle(Duration::from_secs(10)).await);
-        // Reaped by the test: the signal reached it.
-        let st = child.wait().unwrap();
-        assert!(!st.success());
+        // A numeric PID without a private monitor proof authorizes nothing.
+        assert!(child.try_wait().unwrap().is_none());
+        child.kill().unwrap();
+        child.wait().unwrap();
     }
 
     #[tokio::test]
@@ -5068,3 +5475,6 @@ mod launch_guard_tests {
         child.wait().unwrap();
     }
 }
+
+#[cfg(test)]
+mod ownership_tests;

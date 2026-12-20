@@ -226,32 +226,26 @@ fn now_secs() -> u64 {
     cua_vmm::host::now_secs()
 }
 
-/// Stops the process of a VM (TERM, then KILL), after checking that the pid
-/// is still that VM.
+/// A discovered numeric PID is diagnostic data, never a signal capability.
+/// Without durable runtime state there is no private owned-disk control proof.
 async fn end_process(vm: &HostVm) -> Result<(), String> {
-    if !hostvms::still_running(vm) {
+    if !cua_vmm::host::pid_alive(vm.pid) {
         return Ok(());
     }
-    cua_vmm::host::signal(vm.pid, "TERM");
-    for _ in 0..20 {
-        tokio::time::sleep(Duration::from_millis(250)).await;
-        if !hostvms::still_running(vm) {
-            return Ok(());
-        }
-    }
-    cua_vmm::host::signal(vm.pid, "KILL");
-    tokio::time::sleep(Duration::from_millis(500)).await;
-    if hostvms::still_running(vm) {
-        return Err(format!("pid {} did not exit", vm.pid));
-    }
-    Ok(())
+    Err(format!(
+        "{}: writer ownership is unconfirmed; process and files preserved",
+        vm.name
+    ))
 }
 
-/// Ends one VM: the process, its disk and its records. Verifies first that
-/// the pid still is that VM (a reused pid is never signalled).
+/// Ends a VM only through the runtime's private QMP/birth/disk guard.
+/// Process-table names and a failed guarded delete never authorize a fallback.
 async fn end(vm: &HostVm, reason: &Reason) -> Result<(), String> {
-    if !hostvms::still_running(vm) {
-        return Ok(());
+    if vm.recorder_dir.is_some() {
+        return Err(format!(
+            "{}: unrecorded golden writer ownership is unconfirmed; process and files preserved",
+            vm.name
+        ));
     }
     let home = vm.home();
     let rt = cua_vmm::qemu::QemuRuntime::new(cua_vmm::qemu::QemuConfig {
@@ -264,22 +258,9 @@ async fn end(vm: &HostVm, reason: &Reason) -> Result<(), String> {
             // Turned off, kept: `start` brings it back.
             rt.stop(&vm.name).await.map_err(|e| e.to_string())?;
         }
-        // A golden recorder is no Space the runtime knows: end its process
-        // and drop its recording directory.
-        _ if vm.recorder_dir.is_some() => {
-            end_process(vm).await.map_err(|k| k.to_string())?;
-            let _ = std::fs::remove_dir_all(vm.dir());
-        }
-        _ => match rt.delete(&vm.name).await {
-            Ok(()) | Err(cua_vmm::VmmError::NotFound(_)) => {}
-            Err(e) => {
-                // No usable state file: stop the process by its pid, then
-                // drop the directory (only this VM's own).
-                tracing::warn!(vm = %vm.name, error = %e, "ending a VM by its process");
-                end_process(vm).await.map_err(|k| format!("{e}; {k}"))?;
-                let _ = std::fs::remove_dir_all(vm.dir());
-            }
-        },
+        _ => rt.delete(&vm.name).await.map_err(|e| {
+            format!("{e}; guarded cleanup unconfirmed, process and files preserved")
+        })?,
     }
     if !matches!(reason, Reason::ExpiredSuspend) {
         let state = StateStore::new(home.join("sandboxes"));
@@ -415,6 +396,153 @@ pub async fn sweep_vms(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(any(unix, windows))]
+    struct OwnedChild(std::process::Child);
+
+    #[cfg(any(unix, windows))]
+    impl Drop for OwnedChild {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    #[cfg(any(unix, windows))]
+    fn lookalike(root: &Path, name: &str) -> OwnedChild {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let bin = root.join("bin/qemu-system-x86_64");
+            std::fs::create_dir_all(bin.parent().unwrap()).unwrap();
+            // A shell builtin blocks on our retained stdin. No detached child
+            // or real VM is created; the old pathname reaper would signal it.
+            std::fs::write(&bin, "#!/bin/sh\nread ignored\n").unwrap();
+            std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+            OwnedChild(
+                std::process::Command::new(&bin)
+                    .args(["-name", name, "-pidfile"])
+                    .arg(root.join("home/vmm/qemu").join(name).join("qemu.pid"))
+                    .stdin(std::process::Stdio::piped())
+                    .spawn()
+                    .unwrap(),
+            )
+        }
+        #[cfg(windows)]
+        {
+            let _ = (root, name);
+            OwnedChild(
+                std::process::Command::new("powershell.exe")
+                    .args([
+                        "-NoProfile",
+                        "-NonInteractive",
+                        "-Command",
+                        "Start-Sleep -Seconds 300",
+                    ])
+                    .stdin(std::process::Stdio::null())
+                    .spawn()
+                    .unwrap(),
+            )
+        }
+    }
+
+    fn runtime_fixture(root: &Path, pid: Option<u32>) -> HostVm {
+        let vm = HostVm {
+            pid: pid.unwrap_or(0),
+            name: "vm".into(),
+            root: root.join("home/vmm/qemu"),
+            age: Duration::from_secs(99_999),
+            recorder_dir: None,
+        };
+        std::fs::create_dir_all(vm.dir()).unwrap();
+        let disk = vm.dir().join("disk.qcow2");
+        std::fs::write(&disk, b"preserve owned disk").unwrap();
+        let state = serde_json::json!({
+            "name":"vm", "kind":"instance", "arch":"x86_64", "os":"linux",
+            "disk":disk, "disk_format":"qcow2", "firmware":{"type":"bios"},
+            "cpus":1, "memory_mb":256, "created_at":1, "pid":pid
+        });
+        std::fs::write(
+            vm.dir().join("state.json"),
+            serde_json::to_vec(&state).unwrap(),
+        )
+        .unwrap();
+        std::fs::write(vm.dir().join("qemu.pid"), vm.pid.to_string()).unwrap();
+        std::fs::create_dir_all(vm.home().join("sandboxes/.pool")).unwrap();
+        std::fs::write(vm.home().join("sandboxes/vm.json"), b"owned record").unwrap();
+        std::fs::write(
+            vm.home().join("sandboxes/.pool/vm.json"),
+            b"owned pool record",
+        )
+        .unwrap();
+        vm
+    }
+
+    #[cfg(any(unix, windows))]
+    #[tokio::test]
+    async fn guarded_delete_failure_never_falls_back_to_a_lookalike_pid() {
+        let root = tempfile::tempdir().unwrap();
+        let mut other = lookalike(root.path(), "vm");
+        let vm = runtime_fixture(root.path(), Some(other.0.id()));
+        let before = std::fs::read(vm.dir().join("state.json")).unwrap();
+        assert!(
+            end(&vm, &Reason::Expired)
+                .await
+                .unwrap_err()
+                .contains("preserved")
+        );
+        assert!(
+            other.0.try_wait().unwrap().is_none(),
+            "foreign Child survives"
+        );
+        assert_eq!(std::fs::read(vm.dir().join("state.json")).unwrap(), before);
+        assert_eq!(
+            std::fs::read(vm.dir().join("disk.qcow2")).unwrap(),
+            b"preserve owned disk"
+        );
+        assert!(vm.home().join("sandboxes/vm.json").exists());
+        assert!(vm.home().join("sandboxes/.pool/vm.json").exists());
+    }
+
+    #[cfg(any(unix, windows))]
+    #[tokio::test]
+    async fn golden_and_homeless_candidates_never_authorize_pid_control() {
+        let root = tempfile::tempdir().unwrap();
+        let mut other = lookalike(root.path(), "vm");
+        let mut vm = runtime_fixture(root.path(), Some(other.0.id()));
+        let recording = vm.root.join("_golden/.rec-owned");
+        std::fs::create_dir_all(&recording).unwrap();
+        std::fs::write(recording.join("mem.state"), b"retain migration state").unwrap();
+        vm.recorder_dir = Some(recording.clone());
+        assert!(end(&vm, &Reason::Unrecorded).await.is_err());
+        assert!(end_process(&vm).await.is_err());
+        assert!(other.0.try_wait().unwrap().is_none());
+        assert_eq!(
+            std::fs::read(recording.join("mem.state")).unwrap(),
+            b"retain migration state"
+        );
+        let report = sweep_vms(
+            root.path(),
+            false,
+            vec![],
+            vec![vm],
+            &Policy::default(),
+            false,
+        )
+        .await;
+        assert!(report[0].error.as_deref().unwrap().contains("unconfirmed"));
+        assert!(other.0.try_wait().unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn confirmed_stopped_runtime_state_can_be_deleted_through_the_guard() {
+        let root = tempfile::tempdir().unwrap();
+        let vm = runtime_fixture(root.path(), None);
+        end(&vm, &Reason::Expired).await.unwrap();
+        assert!(!vm.dir().exists());
+        assert!(!vm.home().join("sandboxes/vm.json").exists());
+        assert!(!vm.home().join("sandboxes/.pool/vm.json").exists());
+    }
 
     fn vm(name: &str, age: u64) -> HostVm {
         HostVm {
