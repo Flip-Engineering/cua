@@ -1596,7 +1596,7 @@ async fn run(cli: Cli, out: &mut dyn Write) -> Result<i32, CuaError> {
                 TrajCmd::Ls { machine } => trajectory::cmd_ls(machine.clone(), json, out),
                 TrajCmd::View { target, port } => trajectory::cmd_view(target.clone(), *port, out),
                 TrajCmd::Stop => {
-                    trajectory::stop_server(false);
+                    trajectory::stop_server(false)?;
                     Ok(0)
                 }
                 TrajCmd::Clean {
@@ -1932,6 +1932,22 @@ async fn run(cli: Cli, out: &mut dyn Write) -> Result<i32, CuaError> {
 
 async fn run_sdk(cli: Cli, out: &mut dyn Write) -> Result<i32, CuaError> {
     let json = cli.json;
+    // Establish local stop state before generic discovery/open can mask a
+    // denied query as an embedded runtime or remove discovery records.
+    let stop_address = if matches!(cli.command, Command::Daemon(DaemonCmd::Stop))
+        && !cli.embedded
+        && cli.daemon.is_none()
+    {
+        match cua_daemon::daemon_stop_address(&cua_daemon::cua_home())? {
+            Some(address) => Some(address),
+            None => {
+                line(out, "no cua daemon is running");
+                return Ok(0);
+            }
+        }
+    } else {
+        None
+    };
     let needs_session = matches!(
         cli.command,
         Command::Sandbox(_)
@@ -1971,7 +1987,18 @@ async fn run_sdk(cli: Cli, out: &mut dyn Write) -> Result<i32, CuaError> {
     {
         daemon_start(&cli, false, None, "127.0.0.1:0", &mut std::io::stderr()).await?;
     }
-    let cua = open(&cli, needs_session).await?;
+    let cua = match stop_address {
+        Some(cua_daemon::client::DaemonAddress::Socket(path)) => {
+            let address = path.into_os_string().into_string().map_err(|_| {
+                CuaError::InvalidArgument("the daemon socket address is not valid UTF-8".into())
+            })?;
+            Cua::connect(Some(address), None)?
+        }
+        Some(cua_daemon::client::DaemonAddress::Url { url, token }) => {
+            Cua::connect(Some(url), Some(token))?
+        }
+        None => open(&cli, needs_session).await?,
+    };
     match cli.command {
         Command::Sandbox(cmd) => return sandbox::run(&cua, *cmd, json, out).await,
         Command::Viewer { listen, no_open } => {
@@ -3415,6 +3442,52 @@ mod tests {
         // test thread's stack in an unoptimized Windows build.
         let r = Box::pin(run(cli, &mut out)).await;
         (r, String::from_utf8(out).unwrap())
+    }
+
+    #[tokio::test]
+    async fn daemon_stop_absent_succeeds_before_any_embedded_state_is_created() {
+        let _env = util::test_env::isolated();
+        let home = util::cua_home();
+        let cli = Cli::try_parse_from(["cua", "daemon", "stop"]).unwrap();
+        let result = Box::pin(run(cli, &mut Vec::new())).await;
+        assert_eq!(result.unwrap(), 0);
+        assert_eq!(std::fs::read_dir(home).unwrap().count(), 0);
+    }
+
+    #[tokio::test]
+    async fn daemon_stop_uncertain_record_fails_without_generic_discovery_cleanup() {
+        let _env = util::test_env::isolated();
+        let home = util::cua_home();
+        let path = home.join("daemon.json");
+        std::fs::write(&path, b"malformed private daemon evidence").unwrap();
+        let cli = Cli::try_parse_from(["cua", "daemon", "stop"]).unwrap();
+        let result = Box::pin(run(cli, &mut Vec::new())).await;
+        assert!(result.is_err());
+        assert_eq!(
+            std::fs::read(path).unwrap(),
+            b"malformed private daemon evidence"
+        );
+        assert_eq!(std::fs::read_dir(home).unwrap().count(), 1);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn daemon_stop_non_utf8_socket_is_never_replaced_with_a_lossy_address() {
+        use std::os::unix::ffi::OsStringExt;
+        let _env = util::test_env::isolated();
+        let parent = util::cua_home();
+        let home = parent.join(std::ffi::OsString::from_vec(vec![b'c', 0xff]));
+        std::fs::create_dir(&home).unwrap();
+        let socket = home.join("cua.sock");
+        let _listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+        // SAFETY: the isolated test holds the environment lock until drop.
+        unsafe {
+            std::env::set_var("CUA_HOME", &home);
+        }
+        let cli = Cli::try_parse_from(["cua", "daemon", "stop"]).unwrap();
+        let result = Box::pin(run(cli, &mut Vec::new())).await;
+        assert!(matches!(result, Err(CuaError::InvalidArgument(_))));
+        assert_eq!(std::fs::read_dir(home).unwrap().count(), 1);
     }
 
     #[test]

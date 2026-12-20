@@ -13,9 +13,9 @@
 //!   `vmm/qemu`, and its `-name` is `<name>`, and
 //! * that pid file holds its own pid.
 //!
-//! Anything else (another program's QEMU, a hand-started VM) is never
-//! reported, so it is never stopped. The home a VM belongs to is read off
-//! its pid file, so one home's sweep cannot reach another home's VMs.
+//! These are discovery candidates, not control capabilities. Command lines
+//! and PID files do not prove process ownership or prevent PID reuse. A caller
+//! must use the runtime's private owned-disk control guard before any action.
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -270,8 +270,8 @@ pub fn vms_of(root: &Path) -> Vec<HostVm> {
     host_vms().into_iter().filter(|v| v.root == root).collect()
 }
 
-/// Whether `vm` is still the same process (pid reuse must never make a
-/// reap hit another program).
+/// Whether the process table still reports this candidate. Diagnostic only;
+/// the check and a later action cannot atomically prevent PID reuse.
 pub fn still_running(vm: &HostVm) -> bool {
     let out = ps();
     parse_ps(&out)

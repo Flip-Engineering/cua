@@ -339,14 +339,12 @@ pub(crate) async fn newer_daemon_version() -> Option<String> {
 /// the app updated to 0.7.0 was left without its daemon).
 pub(crate) const STOP_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
 
-/// How long [`stop_daemon`] waits after each signal to a daemon that did
-/// not exit when asked.
+/// Additional exit wait after the authenticated shutdown grace period.
 #[cfg(unix)]
 const TERMINATE_WAIT: std::time::Duration = std::time::Duration::from_secs(3);
 
 /// Asks the running daemon to stop and waits (bounded by [`STOP_WAIT`])
-/// for it to go; a cua daemon still running then is ended (SIGTERM, then
-/// SIGKILL).
+/// for it to go. Unconfirmed process ownership preserves the old process.
 pub(crate) async fn stop_daemon(discovery: &Path, pid: u32) -> Result<(), CuaError> {
     stop_daemon_within(discovery, pid, STOP_WAIT).await
 }
@@ -371,16 +369,15 @@ async fn stop_daemon_within(
         }
         tokio::time::sleep(tick).await;
     }
-    // Asked and waited for, it still runs: after an app update such a
-    // daemon (its listeners closed, its process idle) kept holding the
-    // Keyvault socket (#4950). End it, so this build's daemon replaces it.
+    // Closed listeners do not prove exit. Wait once more without signalling
+    // a persisted PID; an unconfirmed live process prevents replacement.
     #[cfg(unix)]
     if tokio::task::spawn_blocking(move || cua_daemon::terminate_daemon(pid, TERMINATE_WAIT))
         .await
         .unwrap_or(false)
     {
         eprintln!(
-            "{}: the running {} daemon (pid {pid}) did not exit when asked; ended it",
+            "{}: the running {} daemon (pid {pid}) has now exited",
             crate::util::cli(),
             crate::util::cli()
         );
@@ -427,31 +424,35 @@ mod tests {
         stop_daemon(&discovery, pid).await.unwrap();
     }
 
-    /// The daemon of #4950: asked to stop, it closed its listeners but its
-    /// process never exited. It ignores SIGTERM here, so SIGKILL ends it.
+    /// Missing listeners and a matching name do not grant process ownership.
     #[tokio::test]
-    async fn a_daemon_that_never_exits_is_ended() {
+    async fn an_unconfirmed_daemon_prevents_replacement_and_preserves_discovery() {
         use std::os::unix::fs::PermissionsExt;
         let _env = crate::util::test_env::isolated();
         let home = tempfile::tempdir().unwrap();
         let exe = home.path().join("cua");
-        std::fs::write(&exe, "#!/bin/sh\ntrap '' TERM\nwhile :; do sleep 1; done\n").unwrap();
+        std::fs::write(&exe, "#!/bin/sh\nread ignored\n").unwrap();
         std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let mut child = Command::new(&exe)
-            .args(["daemon", "start", "--foreground"])
-            .spawn()
-            .unwrap();
-        let pid = child.id();
-        // Reaped as soon as it dies, so a killed one is not left a zombie.
-        let reaper = std::thread::spawn(move || child.wait().unwrap());
-        tokio::time::sleep(Duration::from_millis(300)).await;
+        let mut child = Process(
+            Command::new(&exe)
+                .args(["daemon", "start", "--foreground"])
+                .stdin(std::process::Stdio::piped())
+                .spawn()
+                .unwrap(),
+        );
+        let pid = child.0.id();
 
         let discovery = home.path().join("daemon.json");
-        stop_daemon_within(&discovery, pid, Duration::from_millis(300))
+        std::fs::write(&discovery, b"preserve unconfirmed discovery").unwrap();
+        let error = stop_daemon_within(&discovery, pid, Duration::from_millis(100))
             .await
-            .expect("the stuck daemon is ended");
-        assert!(!reaper.join().unwrap().success());
-        assert!(!cua_daemon::pid_alive(pid));
+            .unwrap_err();
+        assert!(error.to_string().contains("did not stop"));
+        assert!(child.0.try_wait().unwrap().is_none());
+        assert_eq!(
+            std::fs::read(&discovery).unwrap(),
+            b"preserve unconfirmed discovery"
+        );
     }
 
     /// UL2: a `cua daemon start` does not hand the daemon to an app's cua

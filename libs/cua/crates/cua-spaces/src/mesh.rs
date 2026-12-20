@@ -785,7 +785,10 @@ mod tests {
         coord.set_mesh(false);
         // A call cut at that moment is explained (the node is unusable).
         let cut = clients
-            .cut_reason("relay:m1", Duration::from_secs(5))
+            .cut_reason(
+                "relay:m1",
+                cua_mesh::testing::max_reconnect_delay() + Duration::from_secs(5),
+            )
             .await
             .expect("the cut is explained");
         assert!(cut.contains("no mesh coordinator"), "{cut}");

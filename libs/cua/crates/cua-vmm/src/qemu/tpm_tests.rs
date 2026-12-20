@@ -82,9 +82,18 @@ async fn daemon_script_success_failure_and_force_stop() {
                 .unwrap();
             assert!(host::pid_alive(pid));
             st.pid = None;
+            assert!(runtime.force_stop(&mut st, Duration::ZERO).await.is_err());
+            assert!(dir.join("swtpm.test.pid").exists());
+            assert!(host::pid_alive(pid));
+            // The daemonized fixture has a fixed 30-second lifetime. Wait
+            // for its own exit; a pidfile never authorizes a signal.
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(35);
+            while process_identity::observe(pid) != process_identity::Observation::Dead {
+                assert!(tokio::time::Instant::now() < deadline);
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
             runtime.force_stop(&mut st, Duration::ZERO).await.unwrap();
             assert!(!dir.join("swtpm.test.pid").exists());
-            assert!(!host::pid_alive(pid));
         } else {
             assert!(!output.status.success());
             assert!(!dir.join("started").exists());
@@ -248,8 +257,29 @@ fn wait_started(child: &mut std::process::Child, record: &Path, tpm_dir: &Path) 
     panic!("fake swtpm did not start");
 }
 
+/// Own test children through their real unreaped Child handle, so a failed
+/// assertion never leaves a fake daemon running after its fixture is gone.
+pub(super) struct OwnedFake(std::process::Child);
+impl std::ops::Deref for OwnedFake {
+    type Target = std::process::Child;
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+impl std::ops::DerefMut for OwnedFake {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.0
+    }
+}
+impl Drop for OwnedFake {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
 /// A running fake swtpm serving `tpm_dir`, recorded in `record`.
-pub(super) fn spawn_fake(link: &Path, record: &Path, tpm_dir: &Path) -> std::process::Child {
+pub(super) fn spawn_fake(link: &Path, record: &Path, tpm_dir: &Path) -> OwnedFake {
     let mut child = std::process::Command::new(link)
         .args(fake_args(record, tpm_dir))
         .stdout(std::process::Stdio::null())
@@ -257,11 +287,11 @@ pub(super) fn spawn_fake(link: &Path, record: &Path, tpm_dir: &Path) -> std::pro
         .spawn()
         .unwrap();
     wait_started(&mut child, record, tpm_dir);
-    child
+    OwnedFake(child)
 }
 
 /// The same, with TERM ignored (an ignored signal survives `exec`).
-fn spawn_fake_ignoring_term(link: &Path, record: &Path, tpm_dir: &Path) -> std::process::Child {
+fn spawn_fake_ignoring_term(link: &Path, record: &Path, tpm_dir: &Path) -> OwnedFake {
     let mut child = std::process::Command::new("/bin/sh")
         .args(["-c", "trap \"\" TERM; exec \"$0\" \"$@\""])
         .arg(link)
@@ -271,7 +301,7 @@ fn spawn_fake_ignoring_term(link: &Path, record: &Path, tpm_dir: &Path) -> std::
         .spawn()
         .unwrap();
     wait_started(&mut child, record, tpm_dir);
-    child
+    OwnedFake(child)
 }
 
 pub(super) fn tpm_state(name: &str, dir: &Path) -> QemuState {
@@ -335,8 +365,19 @@ async fn stop_tpm_leaves_other_processes() {
         let record = dir.join("swtpm.mine.pid");
         std::fs::write(&record, &pid).unwrap();
         st.pid = None;
-        runtime.force_stop(&mut st, Duration::ZERO).await.unwrap();
-        assert!(!record.exists(), "{pid}");
+        let live =
+            process_identity::observe(pid.parse().unwrap()) != process_identity::Observation::Dead;
+        let stopped = runtime.force_stop(&mut st, Duration::ZERO).await;
+        assert_eq!(
+            stopped.is_err(),
+            live,
+            "unconfirmed live PID is preserved: {pid}"
+        );
+        assert_eq!(
+            record.exists(),
+            live,
+            "record ownership remains explicit: {pid}"
+        );
     }
     for child in [
         &mut sleeper,
@@ -352,7 +393,7 @@ async fn stop_tpm_leaves_other_processes() {
 }
 
 #[tokio::test]
-async fn stop_tpm_kills_a_swtpm_that_ignores_term() {
+async fn stop_tpm_preserves_an_unconfirmed_live_swtpm() {
     use std::os::unix::process::ExitStatusExt;
     let tmp = tempfile::tempdir().unwrap();
     let link = fake_swtpm_link(tmp.path());
@@ -366,9 +407,9 @@ async fn stop_tpm_kills_a_swtpm_that_ignores_term() {
     let record = dir.join("swtpm.a.pid");
     let mut fake = spawn_fake_ignoring_term(&link, &record, &tpm);
     let st = tpm_state("vm", &dir);
-    runtime.stop_tpm(&st).await.unwrap();
-    assert!(!record.exists());
-    assert_eq!(fake.wait().unwrap().signal(), Some(9));
+    assert!(runtime.stop_tpm(&st).await.is_err());
+    assert!(record.exists());
+    assert!(fake.try_wait().unwrap().is_none());
 }
 
 #[test]
@@ -440,7 +481,17 @@ async fn cancelled_launch_child() {
     // still exercise both processes after they started.
     for file in ["fake.pid", "qemu.pid"] {
         match std::fs::read_to_string(root.join(file)) {
-            Ok(pid) => assert!(!host::pid_alive(pid.trim().parse().unwrap()), "{file}"),
+            Ok(pid) => {
+                let pid = pid.trim().parse().unwrap();
+                let deadline = tokio::time::Instant::now() + Duration::from_secs(35);
+                while process_identity::observe(pid) != process_identity::Observation::Dead {
+                    assert!(
+                        tokio::time::Instant::now() < deadline,
+                        "finite fixture did not exit: {file}"
+                    );
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound && !late => {}
             Err(e) => panic!("{file}: {e}"),
         }
@@ -459,8 +510,8 @@ async fn cancelled_launch_child() {
         .collect();
     assert!(live.is_empty(), "processes survived VM release: {live:?}");
     assert!(
-        tpm_records(&dir).unwrap().is_empty(),
-        "its record is removed"
+        !tpm_records(&dir).unwrap().is_empty(),
+        "unknown cleanup retains the persisted TPM record"
     );
 
     drop(_owner);
@@ -564,8 +615,8 @@ async fn abandoned_launch_stops_swtpm() {
     guard.tpm = Some((record.clone(), tpm));
     drop(guard);
     assert!(crate::cleanup::settle(Duration::from_secs(10)).await);
-    assert!(fake.wait().is_ok());
-    assert!(!record.exists());
+    assert!(fake.try_wait().unwrap().is_none());
+    assert!(record.exists());
 }
 
 #[tokio::test]
@@ -583,7 +634,10 @@ async fn late_cleanup_leaves_the_replacement_swtpm() {
     let new_record = tmp.path().join("swtpm.new.pid");
     let mut new = spawn_fake(&link, &new_record, &tpm);
     assert!(crate::cleanup::settle(Duration::from_secs(10)).await);
-    old.wait().unwrap();
+    assert!(
+        old.try_wait().unwrap().is_none(),
+        "unconfirmed old PID is never signalled"
+    );
     assert!(new.try_wait().unwrap().is_none(), "replacement survives");
     assert_eq!(record_pid(&new_record).unwrap(), Some(new.id()));
     new.kill().unwrap();
@@ -768,24 +822,31 @@ async fn a_dropped_launch_keeps_the_vm_until_its_cleanup_ends() {
     let _again = tokio::time::timeout(Duration::from_secs(30), runtime.own("vm"))
         .await
         .expect("released after the cleanup");
-    assert_eq!(fake.wait().unwrap().signal(), Some(9));
-    assert!(!record.exists());
+    assert!(fake.try_wait().unwrap().is_none());
+    assert!(record.exists());
 }
 
-/// The failure handler of `start` runs under the VM lock: when a waiting
-/// caller gets the VM, the leftover only the VM-wide stop reaches is gone.
+/// The failure handler of `start` runs under the VM lock. Persisted TPM
+/// pidfiles cannot authorize a signal, so a queued caller sees the live
+/// writers and their files preserved after an unconfirmed cleanup.
 #[test]
 fn failed_start_holds_the_vm_through_its_cleanup() {
-    if Arch::host() != Arch::Aarch64 || host::HostOs::current() == host::HostOs::Windows {
-        return;
-    }
     let tmp = tempfile::tempdir().unwrap();
     // One spelling for every path: scripts rebuild paths from `$PWD`.
     let tmp_root = tmp.path().canonicalize().unwrap();
     let tmp = tmp_root.as_path();
     let bin = tmp.join("bin");
     std::fs::create_dir(&bin).unwrap();
-    let link = fake_swtpm_link(tmp);
+    // Keep the real unreaped Child handles in the parent test. Neither the
+    // SDK nor a pidfile may terminate these unrelated stand-in processes.
+    let mut primary = OwnedFake(
+        std::process::Command::new("sleep").arg("300").spawn().unwrap(),
+    );
+    let mut extra = OwnedFake(
+        std::process::Command::new("sleep").arg("300").spawn().unwrap(),
+    );
+    std::fs::write(tmp.join("fake.pid"), primary.id().to_string()).unwrap();
+    std::fs::write(tmp.join("extra.pid"), extra.id().to_string()).unwrap();
     let exe = |name: &str, body: String| {
         let path = bin.join(name);
         std::fs::write(&path, body).unwrap();
@@ -794,16 +855,17 @@ fn failed_start_holds_the_vm_through_its_cleanup() {
     exe(
         "swtpm",
         format!(
-            "#!/bin/sh\nfor a; do case \"$a\" in file=*) f=\"${{a#file=}}\";; dir=*) d=\"${{a#dir=}}\";; esac; done\n\"{link}\" --exact qemu::tpm_tests::fake_swtpm --nocapture -- --pid \"file=$f\" --tpmstate \"dir=$d\" </dev/null >/dev/null 2>&1 &\nwhile [ ! -S \"$d/swtpm.sock\" ] || [ ! -s \"$f\" ]; do sleep 0.01; done\ncp \"$f\" {pid}\n",
-            link = link.display(),
+            "#!/bin/sh\nfor a; do case \"$a\" in file=*) f=\"${{a#file=}}\";; esac; done\ncp \"{pid}\" \"$f\"\n",
             pid = tmp.join("fake.pid").display()
         ),
     );
     exe(
-        "qemu-system-aarch64",
+        match Arch::host() {
+            Arch::Aarch64 => "qemu-system-aarch64",
+            Arch::X86_64 => "qemu-system-x86_64",
+        },
         format!(
-            "#!/bin/sh\nrm -f \"$PWD/tpm/swtpm.sock\"\n(trap \"\" TERM; exec \"{link}\" socket --exact qemu::tpm_tests::fake_swtpm --nocapture -- --pid \"file=$PWD/swtpm.extra.pid\" --tpmstate \"dir=$PWD/tpm\" </dev/null >/dev/null 2>&1) &\nwhile [ ! -s \"$PWD/swtpm.extra.pid\" ]; do sleep 0.01; done\ncp \"$PWD/swtpm.extra.pid\" {pid}\nexit 1\n",
-            link = link.display(),
+            "#!/bin/sh\ncp \"{pid}\" \"$PWD/swtpm.extra.pid\"\nexit 1\n",
             pid = tmp.join("extra.pid").display()
         ),
     );
@@ -826,6 +888,8 @@ fn failed_start_holds_the_vm_through_its_cleanup() {
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
     );
+    assert!(primary.try_wait().unwrap().is_none());
+    assert!(extra.try_wait().unwrap().is_none());
 }
 
 #[tokio::test]
@@ -850,6 +914,7 @@ async fn failed_start_child() {
     std::fs::create_dir_all(&dir).unwrap();
     let mut st = tpm_state("vm", &dir);
     st.arch = Arch::host();
+    std::fs::write(&st.disk, b"retained owned VM disk").unwrap();
     runtime.save(&st).unwrap();
     let mut spec = StartSpec::new("vm", ImageSource::Existing);
     spec.os = GuestOs::Windows;
@@ -875,20 +940,34 @@ async fn failed_start_child() {
     };
     let e = a.await.unwrap().unwrap_err();
     assert!(
-        matches!(&e, VmmError::Command { code: None, cmd, .. } if cmd.contains("cmdline")),
+        e.to_string().contains("TPM process ownership/exit is unconfirmed"),
         "{e}"
     );
-    assert!(!b.await.unwrap(), "the leftover was gone when B acquired");
-    assert_eq!(runtime.load("vm").unwrap().pid, None);
-    assert!(tpm_records(&dir).unwrap().is_empty());
+    assert!(
+        b.await.unwrap(),
+        "the live writer record is kept when B acquires"
+    );
+    let mut st = runtime.load("vm").unwrap();
+    assert_eq!(
+        process_identity::ownership(st.pid, st.process_birth.as_ref()),
+        process_identity::Ownership::Gone
+    );
+    assert_eq!(tpm_records(&dir).unwrap().len(), 2);
     for f in ["fake.pid", "extra.pid"] {
         let pid: u32 = std::fs::read_to_string(root.join(f))
             .unwrap()
             .trim()
             .parse()
             .unwrap();
-        assert!(!host::pid_alive(pid), "{f}");
+        assert!(
+            matches!(process_identity::observe(pid), process_identity::Observation::Live(_)),
+            "{f}"
+        );
     }
+    assert!(runtime.force_stop(&mut st, Duration::ZERO).await.is_err());
+    assert!(runtime.delete("vm").await.is_err());
+    assert_eq!(std::fs::read(&st.disk).unwrap(), b"retained owned VM disk");
+    assert_eq!(tpm_records(&dir).unwrap().len(), 2);
 }
 
 /// A run directory that cannot be listed is an error everywhere, never "no

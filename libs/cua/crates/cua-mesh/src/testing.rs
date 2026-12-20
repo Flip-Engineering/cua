@@ -629,3 +629,9 @@ async fn serve(state: Arc<State>, mode: Mode, tcp: tokio::net::TcpStream) {
     drop(conns);
     push_netmaps(&state, mode);
 }
+
+/// Maximum coordinator reconnect pacing, for real-socket test deadlines.
+/// Tests add their existing network allowance; production pacing is unchanged.
+pub fn max_reconnect_delay() -> std::time::Duration {
+    crate::reconnect::CAP + crate::reconnect::SPREAD
+}

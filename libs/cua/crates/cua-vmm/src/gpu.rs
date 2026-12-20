@@ -158,8 +158,10 @@ pub struct VirglHost {
     pub gl_device: bool,
     /// `egl-headless` is in `-display help`.
     pub egl_headless: bool,
-    /// A DRM render node (`/dev/dri/renderD128`).
+    /// A DRM character device with current-user read/write access.
     pub render_node: Option<String>,
+    /// Why no usable render node was selected (access remains unverified on error).
+    pub render_node_error: Option<String>,
 }
 
 /// QEMU's option from what the host has. macOS QEMU builds have no
@@ -176,7 +178,9 @@ pub fn qemu_support(os: &str, host: &VirglHost) -> GpuSupport {
     } else if !host.egl_headless {
         "This QEMU has no egl-headless display"
     } else if host.render_node.is_none() {
-        "No GPU render node (/dev/dri/renderD*)"
+        host.render_node_error
+            .as_deref()
+            .unwrap_or("GPU render-node access has not been verified")
     } else {
         ""
     };
@@ -261,17 +265,22 @@ mod tests {
             gl_device: true,
             egl_headless: true,
             render_node: Some("/dev/dri/renderD128".into()),
+            render_node_error: None,
         };
         assert!(qemu_support("linux", &all).pick("virgl").is_ok());
         assert!(qemu_support("macos", &all).options.is_empty());
         let no_node = VirglHost {
             render_node: None,
+            render_node_error: Some(
+                "GPU render nodes exist, but the current user has no read/write access".into(),
+            ),
             ..all.clone()
         };
         assert_eq!(
             qemu_support("linux", &no_node).options[0].reason,
-            "No GPU render node (/dev/dri/renderD*)"
+            "GPU render nodes exist, but the current user has no read/write access"
         );
+        assert!(!qemu_support("linux", &no_node).options[0].supported);
         let no_gl = VirglHost {
             gl_device: false,
             ..all

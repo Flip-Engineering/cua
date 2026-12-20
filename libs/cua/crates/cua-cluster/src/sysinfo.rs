@@ -165,6 +165,7 @@ pub fn container_millicpus(millicpus: u32) -> u32 {
 pub fn this_machine_status() -> cua_proto::env::v1::HostNodeStatus {
     let total_cpu = cpu_count() * 1000;
     let mem = total_memory_mb().unwrap_or(4096);
+    let (accelerators, accelerator_inventory_state) = accelerator_inventory();
     let mut st = cua_proto::env::v1::HostNodeStatus {
         arch: std::env::consts::ARCH.into(),
         kinds: vec!["container".into(), "vm".into()],
@@ -172,6 +173,8 @@ pub fn this_machine_status() -> cua_proto::env::v1::HostNodeStatus {
         millicpus_free: total_cpu,
         memory_total_mb: mem,
         memory_free_mb: available_memory_mb().unwrap_or(mem),
+        accelerators,
+        accelerator_inventory_state,
         ..Default::default()
     };
     fill_measured(&mut st);
@@ -298,8 +301,34 @@ pub fn usd_per_hour() -> f64 {
 /// `sysctl` and the GPU's IORegistry entry) and NVIDIA GPUs (`nvidia:L4:23
 /// GB`, one per GPU, from `nvidia-smi` when it is installed).
 pub fn accelerators() -> Vec<String> {
-    static CACHE: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
-    CACHE.get_or_init(detect_accelerators).clone()
+    accelerator_inventory().0
+}
+
+/// Optional metadata is disabled for CPU/provider startup by default. An
+/// explicit opt-in starts a single background snapshot; CPU status never
+/// waits for NVIDIA or Apple driver commands, including when opted in.
+/// This describes reported inventory, never driver health or GPU usability.
+pub fn accelerator_inventory() -> (Vec<String>, String) {
+    static START: std::sync::Once = std::sync::Once::new();
+    static SNAPSHOT: std::sync::Mutex<Option<Vec<String>>> = std::sync::Mutex::new(None);
+    let enabled = std::env::var("CUA_HOST_ACCELERATOR_PROBE")
+        .is_ok_and(|v| matches!(v.trim(), "1" | "true" | "yes"));
+    if !enabled {
+        return (Vec::new(), "unprobed".into());
+    }
+    START.call_once(|| {
+        std::thread::spawn(|| {
+            let inventory = detect_accelerators();
+            if let Ok(mut snapshot) = SNAPSHOT.lock() {
+                *snapshot = Some(inventory);
+            }
+        });
+    });
+    match SNAPSHOT.try_lock().ok().and_then(|s| s.clone()) {
+        Some(items) if !items.is_empty() => (items, "reported".into()),
+        Some(_) => (Vec::new(), "unknown".into()),
+        None => (Vec::new(), "probing".into()),
+    }
 }
 
 fn command_output(cmd: &str, args: &[&str]) -> Option<String> {
@@ -913,10 +942,90 @@ mod tests {
     }
 
     #[test]
-    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-    fn apple_silicon_reports_its_gpu() {
-        let a = super::accelerators();
-        assert_eq!(a.len(), 1, "{a:?}");
-        assert!(a[0].starts_with("apple:") && a[0].ends_with(" GB"), "{a:?}");
+    fn accelerator_probe_disabled_child() {
+        let Ok(root) = std::env::var("CUA_ACCELERATOR_TEST_ROOT") else {
+            return;
+        };
+        let status = super::this_machine_status();
+        assert!(status.accelerators.is_empty());
+        assert_eq!(status.accelerator_inventory_state, "unprobed");
+        assert_eq!(
+            super::accelerator_inventory(),
+            (Vec::new(), "unprobed".into())
+        );
+        assert!(!std::path::Path::new(&root).join("invoked").exists());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn cpu_profile_never_invokes_gpu_metadata_commands() {
+        // The native qualifier supplies real PE executables: cmd/bat files
+        // do not fence Command::new("nvidia-smi") on Windows.
+        let fence = std::path::PathBuf::from(
+            std::env::var_os("FLIP_HARDWARE_COMMAND_FENCE")
+                .expect("native hardware-command fence is required"),
+        );
+        let log = std::path::PathBuf::from(
+            std::env::var_os("FLIP_HARDWARE_COMMAND_LOG")
+                .expect("native hardware-command log is required"),
+        );
+        assert!(fence.is_absolute() && fence.is_dir());
+        for name in ["nvidia-smi.exe", "ioreg.exe"] {
+            let bytes = std::fs::read(fence.join(name)).expect("native fence executable");
+            assert!(
+                bytes.starts_with(b"MZ"),
+                "{name} must be a native PE executable"
+            );
+        }
+        let before = std::fs::read(&log).expect("existing private hardware-command log");
+        let root = tempfile::tempdir().unwrap();
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "sysinfo::tests::accelerator_probe_disabled_child",
+                "--nocapture",
+            ])
+            .env("CUA_ACCELERATOR_TEST_ROOT", root.path())
+            .env("CUA_HOST_ACCELERATOR_PROBE", "0")
+            .env("PATH", &fence)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
+        assert_eq!(
+            std::fs::read(&log).unwrap(),
+            before,
+            "no metadata command attempted"
+        );
+        assert!(!root.path().join("invoked").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cpu_profile_never_invokes_gpu_metadata_commands() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = tempfile::tempdir().unwrap();
+        for name in ["nvidia-smi", "ioreg"] {
+            let path = root.path().join(name);
+            std::fs::write(
+                &path,
+                "#!/bin/sh\nprintf invoked >> \"$CUA_ACCELERATOR_TEST_ROOT/invoked\"\nexit 1\n",
+            )
+            .unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "sysinfo::tests::accelerator_probe_disabled_child",
+                "--nocapture",
+            ])
+            .env("CUA_ACCELERATOR_TEST_ROOT", root.path())
+            .env("CUA_HOST_ACCELERATOR_PROBE", "0")
+            .env("PATH", root.path())
+            .status()
+            .unwrap();
+        assert!(status.success());
+        assert!(!root.path().join("invoked").exists());
     }
 }

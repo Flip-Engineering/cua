@@ -344,6 +344,9 @@ fn resolve(target: Option<&str>) -> Option<PathBuf> {
 /// loopback (a detached `cua trajectory serve` process) and opens the
 /// hosted viewer.
 pub fn cmd_view(target: Option<String>, port: u16, out: &mut dyn Write) -> Result<i32, CuaError> {
+    // Never overwrite a live server's only record or launch a replacement
+    // on the strength of a persisted numeric PID.
+    stop_server(true)?;
     let Some(session) = resolve(target.as_deref()) else {
         let label = target.map(|t| format!(" for '{t}'")).unwrap_or_default();
         return Err(CuaError::NotFound(format!(
@@ -351,7 +354,6 @@ pub fn cmd_view(target: Option<String>, port: u16, out: &mut dyn Write) -> Resul
         )));
     };
     let zip = zip_session(&session)?;
-    stop_server(true);
     let dir = zip.parent().unwrap_or(Path::new(".")).to_path_buf();
     let exe = std::env::current_exe().map_err(internal)?;
     let child = std::process::Command::new(exe)
@@ -393,58 +395,34 @@ pub fn cmd_view(target: Option<String>, port: u16, out: &mut dyn Write) -> Resul
     Ok(0)
 }
 
-/// Stops the file server started by `view`. Returns whether one ran.
-pub fn stop_server(quiet: bool) -> bool {
-    let p = pid_file();
-    let Ok(raw) = std::fs::read_to_string(&p) else {
-        if !quiet {
-            eprintln!("No file server is running.");
-        }
-        return false;
-    };
-    let _ = std::fs::remove_file(&p);
-    let Some(pid) = serde_json::from_str::<serde_json::Value>(&raw)
-        .ok()
-        .and_then(|v| v["pid"].as_u64())
-    else {
-        return false;
-    };
-    let stopped = kill_own_server(pid as u32);
+/// Clears an exited server's record. A legacy live server has no private
+/// authenticated control endpoint, so its process and record are preserved.
+pub fn stop_server(quiet: bool) -> Result<bool, CuaError> {
+    let stopped = clear_exited_server(&pid_file())?;
     if !quiet {
-        if stopped {
-            eprintln!("Stopped file server (pid {pid}).");
-        } else {
-            eprintln!("Server was not running (stale PID file removed).");
-        }
+        eprintln!("No live file server is recorded.");
     }
-    stopped
+    Ok(stopped)
 }
 
-/// Terminates `pid` only if it is our own `cua trajectory serve` process.
-fn kill_own_server(pid: u32) -> bool {
-    #[cfg(unix)]
-    {
-        let Ok(o) = std::process::Command::new("ps")
-            .args(["-p", &pid.to_string(), "-o", "args="])
-            .output()
-        else {
-            return false;
-        };
-        let args = String::from_utf8_lossy(&o.stdout);
-        if !(args.contains("trajectory") && args.contains("serve")) {
-            return false;
-        }
-        // SAFETY: plain kill(2) on a pid we verified is our server.
-        unsafe { libc::kill(pid as i32, libc::SIGTERM) == 0 }
+fn clear_exited_server(path: &Path) -> Result<bool, CuaError> {
+    let raw = match std::fs::read(path) {
+        Ok(raw) => raw,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(internal(e)),
+    };
+    let pid = serde_json::from_slice::<serde_json::Value>(&raw)
+        .ok()
+        .and_then(|v| v["pid"].as_u64())
+        .and_then(|pid| u32::try_from(pid).ok())
+        .filter(|pid| *pid != 0 && *pid <= i32::MAX as u32);
+    if pid.is_none_or(cua_daemon::pid_alive) {
+        return Err(CuaError::Internal(
+            "trajectory server ownership is unconfirmed; process and record preserved".into(),
+        ));
     }
-    #[cfg(not(unix))]
-    {
-        std::process::Command::new("taskkill")
-            .args(["/PID", &pid.to_string(), "/F"])
-            .status()
-            .map(|s| s.success())
-            .unwrap_or(false)
-    }
+    std::fs::remove_file(path).map_err(internal)?;
+    Ok(false)
 }
 
 /// `cua trajectory serve DIR`: a CORS-enabled static file server on
@@ -577,6 +555,100 @@ pub fn cmd_clean(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(any(unix, windows))]
+    struct OwnedServer(std::process::Child);
+
+    #[cfg(any(unix, windows))]
+    impl Drop for OwnedServer {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn a_live_server_pid_preserves_its_record_and_prevents_replacement() {
+        let _env = crate::util::test_env::isolated();
+        let root = tempfile::tempdir().unwrap();
+        // SAFETY: the test holds the CLI environment lock.
+        unsafe { std::env::set_var("CUA_HOME", root.path()) };
+        #[cfg(unix)]
+        let child = {
+            use std::os::unix::fs::PermissionsExt;
+            let exe = root.path().join("cua");
+            std::fs::write(&exe, "#!/bin/sh\nread ignored\n").unwrap();
+            std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+            std::process::Command::new(exe)
+                .args(["trajectory", "serve"])
+                .stdin(std::process::Stdio::piped())
+                .spawn()
+                .unwrap()
+        };
+        #[cfg(windows)]
+        let child = std::process::Command::new("powershell.exe")
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                "Start-Sleep -Seconds 300",
+            ])
+            .spawn()
+            .unwrap();
+        let mut child = OwnedServer(child);
+        let record = serde_json::to_vec(&serde_json::json!({"pid":child.0.id(),"port":0})).unwrap();
+        std::fs::write(pid_file(), &record).unwrap();
+        assert!(
+            stop_server(true)
+                .unwrap_err()
+                .to_string()
+                .contains("unconfirmed")
+        );
+        assert!(
+            cmd_view(None, 0, &mut Vec::new())
+                .unwrap_err()
+                .to_string()
+                .contains("unconfirmed")
+        );
+        assert!(
+            child.0.try_wait().unwrap().is_none(),
+            "foreign Child survives"
+        );
+        assert_eq!(std::fs::read(pid_file()).unwrap(), record);
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn exited_server_records_clear_and_invalid_records_remain() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("server.pid");
+        #[cfg(unix)]
+        let mut child = std::process::Command::new("true").spawn().unwrap();
+        #[cfg(windows)]
+        let mut child = std::process::Command::new("cmd")
+            .args(["/C", "exit 0"])
+            .spawn()
+            .unwrap();
+        let pid = child.id();
+        child.wait().unwrap();
+        std::fs::write(
+            &path,
+            serde_json::to_vec(&serde_json::json!({"pid":pid})).unwrap(),
+        )
+        .unwrap();
+        assert!(!clear_exited_server(&path).unwrap());
+        assert!(!path.exists());
+        for bytes in [
+            b"unknown".as_slice(),
+            b"{\"pid\":0}",
+            b"{\"pid\":4294967296}",
+        ] {
+            std::fs::write(&path, bytes).unwrap();
+            assert!(clear_exited_server(&path).is_err());
+            assert_eq!(std::fs::read(&path).unwrap(), bytes);
+        }
+    }
 
     #[test]
     fn zip_round_trips_through_the_system_unzip() {

@@ -1813,14 +1813,13 @@ impl HostSpacesServer {
                 Ok(v) => v,
                 Err(e) => {
                     self.close_forward(&info.id);
-                    let _ = self.spaces.delete(&info.id).await;
                     self.audit(
                         "failed",
                         caller,
                         &label,
                         &format!("forward a port to {}: {e}", info.id),
                     );
-                    return Err(e);
+                    return Err(retained_registration_error(&info.id, e));
                 }
             };
             let record = ProvidedSpace {
@@ -1884,14 +1883,13 @@ impl HostSpacesServer {
         .await;
         if let Err(e) = attached {
             let e = too_old_for_the_relay(e, &image);
-            let _ = self.spaces.delete(&info.id).await;
             self.audit(
                 "failed",
                 caller,
                 &label,
                 &format!("attach {} to the relay: {e}", info.id),
             );
-            return Err(e);
+            return Err(retained_registration_error(&info.id, e));
         }
         let record = ProvidedSpace {
             relay_machine: attach.machine_id.clone(),
@@ -2453,6 +2451,19 @@ pub(crate) async fn forget_provided(spaces: &Spaces, space: &str) {
         &record.relay_machine
     };
     let _ = provided::audit(&dir, "delete", "local", subject, space);
+}
+
+// Provisioning may have reopened an existing named local sandbox. This API
+// boundary has no affirmative authority to delete it on registration failure.
+fn retained_registration_error(local_space: &str, error: Error) -> Error {
+    let name = local_space.strip_prefix("local:").unwrap_or(local_space);
+    Error::host(
+        "host spaces",
+        format!(
+            "{local_space} was retained after registration failed: {error}. \
+             Correct the registration error and retry with the same native name {name:?}"
+        ),
+    )
 }
 
 /// A Space whose cua-spacesd predates `relay_attach` cannot join the relay,
@@ -3073,6 +3084,9 @@ pub struct HostCapacity {
     /// Accelerators.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub accelerators: Vec<String>,
+    /// unprobed/probing/reported/unknown; empty metadata is not a GPU count.
+    #[serde(default)]
+    pub accelerator_inventory_state: String,
     /// It is draining (takes no new Spaces).
     #[serde(default)]
     pub draining: bool,
@@ -3104,6 +3118,7 @@ impl HostCapacity {
             snapshot_abis: n.snapshot_abis.clone(),
             arch: n.arch.clone(),
             accelerators: n.accelerators.clone(),
+            accelerator_inventory_state: n.accelerator_inventory_state.clone(),
             draining: n.draining,
         }
     }
@@ -3131,6 +3146,7 @@ impl HostCapacity {
             snapshot_abis: self.snapshot_abis.clone(),
             arch: self.arch.clone(),
             accelerators: self.accelerators.clone(),
+            accelerator_inventory_state: self.accelerator_inventory_state.clone(),
             draining: self.draining,
             ..Default::default()
         }

@@ -25,6 +25,8 @@ pub struct QmpClient {
     writer: Writer,
     /// Asynchronous events received while waiting for command replies.
     pub events: Vec<Value>,
+    /// Native peer of this established private IPC session, never a saved PID.
+    pub peer_pid: Option<u32>,
 }
 
 impl QmpClient {
@@ -32,6 +34,23 @@ impl QmpClient {
     /// for a Windows named pipe, else `127.0.0.1:port`) and negotiate
     /// capabilities.
     pub async fn connect(addr: &str) -> Result<Self> {
+        Self::connect_impl(addr, None).await
+    }
+
+    pub(super) async fn connect_launched(
+        addr: &str,
+        pid: u32,
+        birth: Option<&super::process_identity::ProcessBirth>,
+    ) -> Result<Self> {
+        Self::connect_impl(addr, birth.map(|birth| (pid, birth))).await
+    }
+
+    async fn connect_impl(
+        addr: &str,
+        launched: Option<(u32, &super::process_identity::ProcessBirth)>,
+    ) -> Result<Self> {
+        #[cfg(not(windows))]
+        let _ = launched;
         let timed_out = |_| VmmError::Qmp(format!("connect to {addr} timed out"));
         let failed = |e: std::io::Error| VmmError::Qmp(format!("connect to {addr}: {e}"));
         #[cfg(windows)]
@@ -39,7 +58,26 @@ impl QmpClient {
             let path = format!(r"\\.\pipe\{name}");
             let pipe = tokio::time::timeout(Duration::from_secs(5), async {
                 loop {
-                    match tokio::net::windows::named_pipe::ClientOptions::new().open(&path) {
+                    use std::os::windows::{fs::OpenOptionsExt, io::IntoRawHandle};
+                    use windows_sys::Win32::Storage::FileSystem::{
+                        FILE_FLAG_OVERLAPPED, READ_CONTROL, WRITE_DAC,
+                    };
+                    let pipe = if launched.is_some() {
+                        // The owner can provision its new QEMU pipe before
+                        // negotiation. Do not grant this right on reconnect.
+                        std::fs::OpenOptions::new()
+                            .access_mode(0x80000000 | 0x40000000 | READ_CONTROL | WRITE_DAC)
+                            .custom_flags(FILE_FLAG_OVERLAPPED)
+                            .open(&path)
+                            .and_then(|file| unsafe {
+                                tokio::net::windows::named_pipe::NamedPipeClient::from_raw_handle(
+                                    file.into_raw_handle(),
+                                )
+                            })
+                    } else {
+                        tokio::net::windows::named_pipe::ClientOptions::new().open(&path)
+                    };
+                    match pipe {
                         Ok(p) => return Ok(p),
                         // All instances busy: try again shortly.
                         Err(e) if e.raw_os_error() == Some(231) => {
@@ -52,9 +90,39 @@ impl QmpClient {
             .await
             .map_err(timed_out)?
             .map_err(failed)?;
+            use std::os::windows::io::AsRawHandle;
+            use windows_sys::Win32::System::Pipes::GetNamedPipeServerProcessId;
+            let mut pid = 0;
+            // SAFETY: the connected pipe handle is live; pid is a writable DWORD.
+            if unsafe { GetNamedPipeServerProcessId(pipe.as_raw_handle().cast(), &mut pid) } == 0 {
+                return Err(VmmError::Qmp("cannot identify QMP pipe server".into()));
+            }
+            if let Some((expected_pid, expected_birth)) = launched {
+                if expected_pid != pid
+                    || super::process_identity::ownership(Some(pid), Some(expected_birth))
+                        != super::process_identity::Ownership::Matching
+                {
+                    return Err(VmmError::Qmp(
+                        "new QMP pipe does not belong to this launch".into(),
+                    ));
+                }
+                super::process_identity::pipe_security::secure_launched(
+                    pipe.as_raw_handle().cast(),
+                )
+                .map_err(|_| VmmError::Qmp("cannot make new QMP pipe private".into()))?;
+            }
+            super::process_identity::pipe_security::security(pipe.as_raw_handle().cast()).map_err(
+                |_| VmmError::Qmp("QMP pipe is not private to its current owner".into()),
+            )?;
             let (r, w) = tokio::io::split(pipe);
-            return Self::negotiate(Box::new(r), Box::new(w)).await;
+            let mut q = Self::negotiate(Box::new(r), Box::new(w)).await?;
+            q.peer_pid = Some(pid);
+            return Ok(q);
         }
+        #[cfg(unix)]
+        let mut peer_pid = None;
+        #[cfg(not(unix))]
+        let peer_pid = None;
         let (r, w): (Reader, Writer) = match addr.strip_prefix("unix:") {
             #[cfg(unix)]
             Some(path) => {
@@ -65,6 +133,41 @@ impl QmpClient {
                 .await
                 .map_err(timed_out)?
                 .map_err(failed)?;
+                use std::os::fd::AsRawFd;
+                let cred = stream.peer_cred().map_err(failed)?;
+                if cred.uid() != unsafe { libc::geteuid() } {
+                    return Err(VmmError::Qmp(
+                        "private QMP peer belongs to another user".into(),
+                    ));
+                }
+                #[cfg(target_os = "linux")]
+                {
+                    peer_pid = stream
+                        .peer_cred()
+                        .ok()
+                        .and_then(|cred| cred.pid())
+                        .and_then(|p| u32::try_from(p).ok());
+                }
+                #[cfg(target_os = "macos")]
+                {
+                    let mut pid: libc::pid_t = 0;
+                    let mut size = std::mem::size_of_val(&pid) as libc::socklen_t;
+                    // SAFETY: connected socket and a correctly sized writable pid.
+                    if unsafe {
+                        libc::getsockopt(
+                            stream.as_raw_fd(),
+                            0,
+                            libc::LOCAL_PEERPID,
+                            (&mut pid as *mut libc::pid_t).cast(),
+                            &mut size,
+                        )
+                    } == 0
+                    {
+                        peer_pid = u32::try_from(pid).ok();
+                    }
+                }
+                #[cfg(not(target_os = "macos"))]
+                let _ = stream.as_raw_fd();
                 let (r, w) = stream.into_split();
                 (Box::new(r), Box::new(w))
             }
@@ -83,7 +186,9 @@ impl QmpClient {
                 (Box::new(r), Box::new(w))
             }
         };
-        Self::negotiate(r, w).await
+        let mut q = Self::negotiate(r, w).await?;
+        q.peer_pid = peer_pid;
+        Ok(q)
     }
 
     async fn negotiate(r: Reader, w: Writer) -> Result<Self> {
@@ -91,6 +196,7 @@ impl QmpClient {
             reader: BufReader::new(r),
             writer: w,
             events: Vec::new(),
+            peer_pid: None,
         };
         let greeting = c.read_msg().await?;
         if greeting.get("QMP").is_none() {

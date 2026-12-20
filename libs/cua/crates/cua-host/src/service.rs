@@ -247,6 +247,11 @@ pub struct ServiceState {
 pub trait ServiceManager: Send + Sync {
     /// The runner kind.
     fn kind(&self) -> RunnerKind;
+    /// Refuses changing service files when an unconfirmed writer can still
+    /// use them. OS-managed services retain their native control identity.
+    fn check_reconfiguration(&self) -> Result<()> {
+        Ok(())
+    }
     /// Writes the unit / agent / task and enables it (does not start).
     fn install(&self, spec: &ServiceSpec) -> Result<()>;
     /// Starts (or restarts) it.
@@ -328,7 +333,8 @@ pub fn systemd_unit(spec: &ServiceSpec, system: bool) -> String {
          RestartSec=2\n\
          OOMPolicy=continue\n\
          {oom}\
-         KillMode=mixed\n\
+         KillMode=process\n\
+         SendSIGKILL=no\n\
          TimeoutStopSec=10\n\
          StandardOutput=append:{log}\n\
          StandardError=append:{log}\n\
@@ -389,6 +395,8 @@ pub fn launchd_plist(spec: &ServiceSpec) -> String {
   <key>RunAtLoad</key>
   <true/>
   <key>KeepAlive</key>
+  <true/>
+  <key>AbandonProcessGroup</key>
   <true/>
   <key>ThrottleInterval</key>
   <integer>5</integer>
@@ -494,7 +502,7 @@ pub fn windows_task_xml(spec: &ServiceSpec, user: &str) -> String {
     <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>
     <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>
     <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>
-    <AllowHardTerminate>true</AllowHardTerminate>
+    <AllowHardTerminate>false</AllowHardTerminate>
     <StartWhenAvailable>true</StartWhenAvailable>
     <RunOnlyIfNetworkAvailable>false</RunOnlyIfNetworkAvailable>
     <IdleSettings>
@@ -560,6 +568,97 @@ fn run(cmd: &mut Command) -> Result<String> {
     }
 }
 
+/// launchctl's documented absent-service result is distinct from a denied
+/// or unreadable launchd domain. Only this typed absence is idempotent.
+fn run_launchctl(args: &[&str]) -> Result<String> {
+    let mut command = Command::new("launchctl");
+    command.args(args).env("LC_ALL", "C");
+    let out = command
+        .output()
+        .map_err(|e| Error::Service(e.to_string()))?;
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    if args.first() == Some(&"print") && out.status.code() == Some(113) {
+        if let Some(label) = args.get(1).and_then(|target| target.rsplit('/').next()) {
+            if text.contains(&format!("Could not find service \"{label}\"")) {
+                return Err(Error::NotFound(args[1].into()));
+            }
+        }
+    }
+    if out.status.success() {
+        Ok(text)
+    } else {
+        Err(Error::Service(format!(
+            "{command:?} failed: {}",
+            text.trim()
+        )))
+    }
+}
+
+fn remove_service_record(path: &Path) -> Result<()> {
+    match std::fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e.into()),
+    }
+}
+
+fn systemd_loaded(name: &str, command: &mut dyn FnMut(&[&str]) -> Result<String>) -> Result<bool> {
+    match command(&["show", name, "--property=LoadState", "--value"]) {
+        Ok(state) if state.trim() == "not-found" => Ok(false),
+        Ok(state) if !state.trim().is_empty() => Ok(true),
+        Ok(_) => Err(Error::Service(
+            "systemd unit state is unconfirmed; records preserved".into(),
+        )),
+        Err(Error::NotFound(_)) => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
+fn systemd_end(name: &str, command: &mut dyn FnMut(&[&str]) -> Result<String>) -> Result<()> {
+    if systemd_loaded(name, command)? {
+        require_systemd_stop_policy(name, command)?;
+        command(&["stop", name])?;
+        command(&["disable", name])?;
+    }
+    Ok(())
+}
+
+fn safe_systemd_stop_policy(text: &str) -> bool {
+    let lines: Vec<_> = text.lines().map(str::trim).collect();
+    lines.len() == 2 && lines.contains(&"KillMode=process") && lines.contains(&"SendSIGKILL=no")
+}
+
+fn require_systemd_stop_policy(
+    name: &str,
+    command: &mut dyn FnMut(&[&str]) -> Result<String>,
+) -> Result<()> {
+    let properties = command(&[
+        "show",
+        name,
+        "--property=KillMode",
+        "--property=SendSIGKILL",
+    ])?;
+    if !safe_systemd_stop_policy(&properties) {
+        return Err(Error::Service(
+            "loaded systemd stop policy could terminate child writers; records preserved".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn systemd_remove_record(
+    path: &Path,
+    name: &str,
+    command: &mut dyn FnMut(&[&str]) -> Result<String>,
+) -> Result<()> {
+    systemd_end(name, command)?;
+    remove_service_record(path)
+}
+
 fn write_file(path: &Path, content: &str) -> Result<()> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
@@ -608,14 +707,10 @@ impl Systemd {
         self.unit_dir.join(format!("{}.service", service_name()))
     }
 
-    fn remove_legacy(&self) {
+    fn remove_legacy(&self) -> Result<()> {
         let legacy = self.unit_dir.join(format!("{LEGACY_SERVICE_NAME}.service"));
-        if legacy.exists() {
-            let _ = run(self
-                .systemctl()
-                .args(["disable", "--now", LEGACY_SERVICE_NAME]));
-            let _ = std::fs::remove_file(legacy);
-        }
+        // An unlinked unit can still be loaded and running in systemd.
+        systemd_remove_record(&legacy, LEGACY_SERVICE_NAME, &mut |args| self.command(args))
     }
 
     fn systemctl(&self) -> Command {
@@ -625,6 +720,29 @@ impl Systemd {
         }
         c
     }
+
+    fn command(&self, args: &[&str]) -> Result<String> {
+        if args.first() != Some(&"show") {
+            return run(self.systemctl().args(args));
+        }
+        let out = self
+            .systemctl()
+            .args(args)
+            .output()
+            .map_err(|e| Error::Service(e.to_string()))?;
+        let value = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        if value == "not-found" && matches!(out.status.code(), Some(0 | 1)) {
+            return Err(Error::NotFound(args[1].into()));
+        }
+        if out.status.success() {
+            Ok(value)
+        } else {
+            Err(Error::Service(format!(
+                "systemd state is unconfirmed: {}",
+                String::from_utf8_lossy(&out.stderr)
+            )))
+        }
+    }
 }
 
 impl ServiceManager for Systemd {
@@ -632,23 +750,33 @@ impl ServiceManager for Systemd {
         RunnerKind::Systemd
     }
     fn install(&self, spec: &ServiceSpec) -> Result<()> {
-        self.remove_legacy();
+        self.remove_legacy()?;
         write_file(&self.unit_path(), &systemd_unit(spec, self.system))?;
         run(self.systemctl().arg("daemon-reload"))?;
         run(self.systemctl().args(["enable", &service_name()]))?;
         Ok(())
     }
     fn start(&self) -> Result<()> {
+        let name = service_name();
+        if systemd_loaded(&name, &mut |args| self.command(args))? {
+            require_systemd_stop_policy(&name, &mut |args| self.command(args))?;
+        }
         run(self.systemctl().args(["restart", &service_name()])).map(drop)
     }
     fn stop(&self) -> Result<()> {
-        run(self.systemctl().args(["stop", &service_name()])).map(drop)
+        let name = service_name();
+        if systemd_loaded(&name, &mut |args| self.command(args))? {
+            require_systemd_stop_policy(&name, &mut |args| self.command(args))?;
+            self.command(&["stop", &name])?;
+        }
+        Ok(())
     }
     fn uninstall(&self) -> Result<()> {
-        let _ = run(self.systemctl().args(["disable", "--now", &service_name()]));
-        let _ = std::fs::remove_file(self.unit_path());
-        self.remove_legacy();
-        let _ = run(self.systemctl().arg("daemon-reload"));
+        systemd_remove_record(&self.unit_path(), &service_name(), &mut |args| {
+            self.command(args)
+        })?;
+        self.remove_legacy()?;
+        self.command(&["daemon-reload"])?;
         Ok(())
     }
     fn state(&self) -> ServiceState {
@@ -709,15 +837,18 @@ impl Launchd {
         format!("gui/{}/{}", self.uid, launchd_label())
     }
 
-    fn remove_legacy(&self) {
+    fn remove_legacy(&self) -> Result<()> {
         let legacy = self
             .agents_dir
             .join(format!("{LEGACY_LAUNCHD_LABEL}.plist"));
-        if legacy.exists() {
-            let target = format!("gui/{}/{LEGACY_LAUNCHD_LABEL}", self.uid);
-            let _ = run(Command::new("launchctl").args(["bootout", &target]));
-            let _ = std::fs::remove_file(legacy);
-        }
+        // A deleted plist does not unload its launchd job.
+        let target = format!("gui/{}/{LEGACY_LAUNCHD_LABEL}", self.uid);
+        launchd_remove_record(
+            &legacy,
+            &target,
+            &mut run_launchctl,
+            &mut std::thread::sleep,
+        )
     }
 }
 
@@ -725,8 +856,13 @@ impl ServiceManager for Launchd {
     fn kind(&self) -> RunnerKind {
         RunnerKind::Launchd
     }
+    fn check_reconfiguration(&self) -> Result<()> {
+        require_launchd_stop_policy(&self.target(), &mut run_launchctl)?;
+        Ok(())
+    }
     fn install(&self, spec: &ServiceSpec) -> Result<()> {
-        self.remove_legacy();
+        self.check_reconfiguration()?;
+        self.remove_legacy()?;
         write_file(&self.plist_path(), &launchd_plist(spec))
     }
     fn start(&self) -> Result<()> {
@@ -735,24 +871,21 @@ impl ServiceManager for Launchd {
             &format!("gui/{}", self.uid),
             &self.target(),
             &plist,
-            &mut |args: &[&str]| run(Command::new("launchctl").args(args)),
+            &mut run_launchctl,
             &mut |d| std::thread::sleep(d),
         )
     }
     fn stop(&self) -> Result<()> {
-        let target = self.target();
-        if !launchd_loaded(&target, &mut |args: &[&str]| {
-            run(Command::new("launchctl").args(args))
-        }) {
-            // Already stopped: nothing to do (not an error).
-            return Ok(());
-        }
-        run(Command::new("launchctl").args(["bootout", &target])).map(drop)
+        launchd_bootout(&self.target(), &mut run_launchctl, &mut std::thread::sleep)
     }
     fn uninstall(&self) -> Result<()> {
-        let _ = run(Command::new("launchctl").args(["bootout", &self.target()]));
-        let _ = std::fs::remove_file(self.plist_path());
-        self.remove_legacy();
+        launchd_remove_record(
+            &self.plist_path(),
+            &self.target(),
+            &mut run_launchctl,
+            &mut std::thread::sleep,
+        )?;
+        self.remove_legacy()?;
         Ok(())
     }
     fn state(&self) -> ServiceState {
@@ -779,8 +912,154 @@ const LAUNCHD_BOOTOUT_WAIT: std::time::Duration = std::time::Duration::from_secs
 const LAUNCHD_BOOTSTRAP_ATTEMPTS: u32 = 3;
 
 /// `launchctl print <target>` succeeds: the service is loaded.
-fn launchd_loaded(target: &str, launchctl: &mut dyn FnMut(&[&str]) -> Result<String>) -> bool {
-    launchctl(&["print", target]).is_ok()
+fn launchd_loaded(
+    target: &str,
+    launchctl: &mut dyn FnMut(&[&str]) -> Result<String>,
+) -> Result<bool> {
+    match launchctl(&["print", target]) {
+        Ok(_) => Ok(true),
+        Err(Error::NotFound(_)) => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
+fn loaded_launchd_abandons_children(text: &str) -> bool {
+    let mut properties = text
+        .lines()
+        .filter_map(|line| line.strip_prefix("\tproperties = "));
+    let Some(flags) = properties.next() else {
+        return false;
+    };
+    properties.next().is_none()
+        && flags
+            .split('|')
+            .any(|flag| flag.trim() == "abandon process group")
+}
+
+fn require_launchd_stop_policy(
+    target: &str,
+    launchctl: &mut dyn FnMut(&[&str]) -> Result<String>,
+) -> Result<bool> {
+    match launchctl(&["print", target]) {
+        Err(Error::NotFound(_)) => Ok(false),
+        Err(e) => Err(e),
+        Ok(text) if loaded_launchd_abandons_children(&text) => Ok(true),
+        Ok(_) => Err(Error::Service(
+            "loaded launchd child-writer policy is unconfirmed; process and records preserved"
+                .into(),
+        )),
+    }
+}
+
+/// A successful bootout is followed by affirmative absence before any file
+/// removal or replacement. A denied query or failed stop preserves records.
+fn launchd_bootout(
+    target: &str,
+    launchctl: &mut dyn FnMut(&[&str]) -> Result<String>,
+    sleep: &mut dyn FnMut(std::time::Duration),
+) -> Result<()> {
+    if !require_launchd_stop_policy(target, launchctl)? {
+        return Ok(());
+    }
+    launchctl(&["bootout", target])?;
+    wait_launchd_absent(target, launchctl, sleep)
+}
+
+fn wait_launchd_absent(
+    target: &str,
+    launchctl: &mut dyn FnMut(&[&str]) -> Result<String>,
+    sleep: &mut dyn FnMut(std::time::Duration),
+) -> Result<()> {
+    let step = std::time::Duration::from_millis(100);
+    let mut waited = std::time::Duration::ZERO;
+    loop {
+        if !launchd_loaded(target, launchctl)? {
+            return Ok(());
+        }
+        if waited >= LAUNCHD_BOOTOUT_WAIT {
+            return Err(Error::Service(format!(
+                "launchd did not let go of {target}; records preserved"
+            )));
+        }
+        sleep(step);
+        waited += step;
+    }
+}
+
+fn launchd_remove_record(
+    path: &Path,
+    target: &str,
+    launchctl: &mut dyn FnMut(&[&str]) -> Result<String>,
+    sleep: &mut dyn FnMut(std::time::Duration),
+) -> Result<()> {
+    launchd_bootout(target, launchctl, sleep)?;
+    remove_service_record(path)
+}
+
+fn launchd_graceful_stop(
+    target: &str,
+    launchctl: &mut dyn FnMut(&[&str]) -> Result<String>,
+    sleep: &mut dyn FnMut(std::time::Duration),
+) -> Result<()> {
+    let stopped = |result: Result<String>| -> Result<bool> {
+        match result {
+            Err(Error::NotFound(_)) => Ok(true),
+            Err(e) => Err(e),
+            Ok(text) if !loaded_launchd_abandons_children(&text) => Err(Error::Service(
+                "loaded launchd child-writer policy is unconfirmed; records preserved".into(),
+            )),
+            Ok(text) => match text
+                .lines()
+                .find_map(|line| line.trim().strip_prefix("state = "))
+            {
+                Some("not running" | "exited") => Ok(true),
+                Some("running") => Ok(false),
+                _ => Err(Error::Service(
+                    "launchd process state is unconfirmed; records preserved".into(),
+                )),
+            },
+        }
+    };
+    if stopped(launchctl(&["print", target]))? {
+        return Ok(());
+    }
+    launchctl(&["kill", "SIGTERM", target])?;
+    let step = std::time::Duration::from_millis(100);
+    let mut waited = std::time::Duration::ZERO;
+    loop {
+        if stopped(launchctl(&["print", target]))? {
+            return Ok(());
+        }
+        if waited >= LAUNCHD_BOOTOUT_WAIT {
+            return Err(Error::Service(format!(
+                "launchd process did not exit: {target}; records preserved"
+            )));
+        }
+        sleep(step);
+        waited += step;
+    }
+}
+
+fn launchd_start_loaded(
+    target: &str,
+    launchctl: &mut dyn FnMut(&[&str]) -> Result<String>,
+) -> Result<String> {
+    let text = launchctl(&["print", target])?;
+    if !loaded_launchd_abandons_children(&text) {
+        return Err(Error::Service(
+            "loaded helper child-writer policy is unconfirmed; job and spec preserved".into(),
+        ));
+    }
+    match text
+        .lines()
+        .find_map(|line| line.trim().strip_prefix("state = "))
+    {
+        Some("running") => Ok("already running".into()),
+        Some("not running" | "exited") => launchctl(&["kickstart", target]),
+        _ => Err(Error::Service(
+            "loaded helper process state is unconfirmed; job and spec preserved".into(),
+        )),
+    }
 }
 
 /// (Re)starts a LaunchAgent so that running it twice, or while it is
@@ -793,9 +1072,9 @@ fn launchd_loaded(target: &str, launchctl: &mut dyn FnMut(&[&str]) -> Result<Str
 ///    really let go of it: `bootout` returns before the teardown ends, and
 ///    a `bootstrap` in that window fails with `5: Input/output error` (or
 ///    `37: Operation already in progress`).
-/// 3. `bootstrap`; when it fails but the service is loaded after all (a
-///    race with launchd's own `RunAtLoad`/`KeepAlive`), `kickstart -k`
-///    restarts it in place instead. Otherwise retried with a short backoff.
+/// 3. `bootstrap`; when it fails but the service is already running with
+///    the safe loaded policy, accept that result. Otherwise retry a known
+///    absent service with a short backoff, preserving uncertain jobs.
 ///
 /// The error left after every attempt names the service in plain words,
 /// with launchd's own message at the end.
@@ -806,16 +1085,8 @@ pub(crate) fn launchd_restart(
     launchctl: &mut dyn FnMut(&[&str]) -> Result<String>,
     sleep: &mut dyn FnMut(std::time::Duration),
 ) -> Result<()> {
-    let step = std::time::Duration::from_millis(100);
-    let _ = launchctl(&["enable", target]);
-    if launchd_loaded(target, launchctl) {
-        let _ = launchctl(&["bootout", target]);
-        let mut waited = std::time::Duration::ZERO;
-        while waited < LAUNCHD_BOOTOUT_WAIT && launchd_loaded(target, launchctl) {
-            sleep(step);
-            waited += step;
-        }
-    }
+    launchctl(&["enable", target])?;
+    launchd_bootout(target, launchctl, sleep)?;
     let mut last = String::new();
     for attempt in 0..LAUNCHD_BOOTSTRAP_ATTEMPTS {
         if attempt > 0 {
@@ -825,12 +1096,12 @@ pub(crate) fn launchd_restart(
             Ok(_) => return Ok(()),
             Err(e) => last = e.to_string(),
         }
-        if launchd_loaded(target, launchctl) {
-            // Loaded after all: restart it in place.
-            match launchctl(&["kickstart", "-k", target]) {
-                Ok(_) => return Ok(()),
-                Err(e) => last = e.to_string(),
-            }
+        match launchctl(&["print", target]) {
+            Err(Error::NotFound(_)) => {},
+            Err(e) => return Err(e),
+            Ok(text) if loaded_launchd_abandons_children(&text)
+                && text.lines().any(|line| line.trim() == "state = running") => return Ok(()),
+            Ok(_) => return Err(Error::Service("launchd loaded a job after bootstrap failed; identity or running state is unconfirmed, job and records preserved".into())),
         }
     }
     let why = last
@@ -958,7 +1229,16 @@ impl ServiceManager for WindowsTask {
     fn kind(&self) -> RunnerKind {
         RunnerKind::WindowsTask
     }
+    fn check_reconfiguration(&self) -> Result<()> {
+        if self.run_entry_installed() {
+            self.stop()?;
+        }
+        Ok(())
+    }
     fn install(&self, spec: &ServiceSpec) -> Result<()> {
+        if self.run_entry_installed() {
+            self.stop()?;
+        }
         // schtasks reads UTF-16 (the header says so) but also accepts UTF-8
         // without a BOM when the declaration matches; write UTF-16LE + BOM.
         let xml = windows_task_xml(spec, &self.user);
@@ -993,11 +1273,12 @@ impl ServiceManager for WindowsTask {
     }
     fn start(&self) -> Result<()> {
         if !self.run_entry_installed() {
-            let _ = run(Command::new("schtasks").args(["/End", "/TN", WINDOWS_TASK_NAME]));
+            // IgnoreNew makes Run idempotent while this OS-owned task is
+            // already active. Starting it never implicitly stops a writer.
             return run(Command::new("schtasks").args(["/Run", "/TN", WINDOWS_TASK_NAME]))
                 .map(drop);
         }
-        let _ = self.stop();
+        self.stop()?;
         let spec = self.spec()?;
         let (command, arguments) = windows_action(&spec, &system_root());
         let mut cmd = Command::new(&command);
@@ -1025,31 +1306,17 @@ impl ServiceManager for WindowsTask {
             return run(Command::new("schtasks").args(["/End", "/TN", WINDOWS_TASK_NAME]))
                 .map(drop);
         }
-        if let Ok(spec) = self.spec() {
-            for pid in windows_procs::pids_of(&spec.program) {
-                let _ = run(Command::new("taskkill").args(["/PID", &pid.to_string(), "/T", "/F"]));
-            }
-        }
-        Ok(())
+        Err(Error::Service(
+            "logon-process ownership is unconfirmed; process and service records preserved".into(),
+        ))
     }
     fn uninstall(&self) -> Result<()> {
-        let program = self.spec().ok().map(|s| s.program);
-        if self.run_entry_installed() {
-            let _ = self.stop();
-        }
+        self.stop()?;
         self.remove_run_entry();
         let _ = run(Command::new("schtasks").args(["/End", "/TN", WINDOWS_TASK_NAME]));
         let _ = run(Command::new("schtasks").args(["/Delete", "/TN", WINDOWS_TASK_NAME, "/F"]));
-        // `/End` stops only the task's own process (conhost): the cmd.exe
-        // and the driver under it keep running, the driver still online and
-        // cmd.exe holding driver.log open, so ~/.cua/host could not be
-        // removed (CUA-1749).
-        for pid in program
-            .map(|p| windows_procs::pids_of(&p))
-            .unwrap_or_default()
-        {
-            let _ = run(Command::new("taskkill").args(["/PID", &pid.to_string(), "/T", "/F"]));
-        }
+        // The OS task identity controls its own task. Executable-path
+        // enumeration is diagnostic data and never authorizes taskkill.
         let _ = std::fs::remove_file(&self.xml_path);
         remove_legacy_task();
         Ok(())
@@ -1183,9 +1450,9 @@ Pass `--runner process` to keep the plain process without this warning.",
 /// The note `cua host status` prints under a `process` runner.
 pub const PROCESS_RUNNER_NOTE: &str = "  note: the process runner does not start the host again after a reboot or a crash; run `cua host start` after each boot.";
 
-/// A detached process with a pidfile: the fallback where no init system
-/// runs (containers). Not restarted on reboot or crash; `cua host setup`
-/// warns about it ([`auto_fallback_warning`]).
+/// A detached process with a diagnostic pidfile. Legacy live records have
+/// no process capability: stop/restart/uninstall refuse uncertain cleanup.
+/// A system service manager supplies durable lifecycle ownership instead.
 pub struct ProcessRunner {
     /// Directory for `service.json` and `driver.pid`.
     pub dir: PathBuf,
@@ -1198,6 +1465,9 @@ impl ProcessRunner {
     fn pid_path(&self) -> PathBuf {
         self.dir.join("driver.pid")
     }
+    fn pending_path(&self) -> PathBuf {
+        self.dir.join("driver.launching")
+    }
     fn pid(&self) -> Option<u32> {
         std::fs::read_to_string(self.pid_path())
             .ok()?
@@ -1207,36 +1477,60 @@ impl ProcessRunner {
     }
 }
 
-/// Whether `pid` is a live (non-zombie) process.
+/// Whether a process is live or its exit cannot be confirmed. Query failure
+/// never authorizes clearing a persisted process record.
 pub fn process_alive(pid: u32) -> bool {
-    #[cfg(target_os = "linux")]
+    if pid == 0 || pid > i32::MAX as u32 {
+        return false;
+    }
+    #[cfg(unix)]
     {
+        #[cfg(target_os = "linux")]
         if let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) {
-            // Field 3 (after the parenthesised comm) is the state.
-            return stat
+            if let Some(state) = stat
                 .rsplit_once(')')
                 .and_then(|(_, rest)| rest.split_whitespace().next())
-                .is_some_and(|s| s != "Z" && s != "X");
+            {
+                return state != "Z" && state != "X";
+            }
         }
-        false
+        // SAFETY: positive representable PID; signal zero has no effect.
+        let result = unsafe { libc::kill(pid as libc::pid_t, 0) };
+        return result == 0 || std::io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH);
     }
-    #[cfg(all(unix, not(target_os = "linux")))]
+    #[cfg(windows)]
     {
-        // SAFETY: signal 0 only checks for existence/permission.
-        unsafe { libc::kill(pid as libc::pid_t, 0) == 0 }
+        use windows_sys::Win32::Foundation::{
+            CloseHandle, ERROR_INVALID_PARAMETER, GetLastError, STILL_ACTIVE,
+        };
+        use windows_sys::Win32::System::Threading::{
+            GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+        };
+        // SAFETY: query-only process handle, closed exactly once below.
+        let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+        if handle.is_null() {
+            return unsafe { GetLastError() } != ERROR_INVALID_PARAMETER;
+        }
+        let mut code = 0;
+        unsafe {
+            let queried = GetExitCodeProcess(handle, &mut code) != 0;
+            CloseHandle(handle);
+            return !queried || code == STILL_ACTIVE as u32;
+        }
     }
-    #[cfg(not(unix))]
-    {
-        let _ = pid;
-        false
-    }
+    #[cfg(not(any(unix, windows)))]
+    true
 }
 
 impl ServiceManager for ProcessRunner {
     fn kind(&self) -> RunnerKind {
         RunnerKind::Process
     }
+    fn check_reconfiguration(&self) -> Result<()> {
+        self.stop()
+    }
     fn install(&self, spec: &ServiceSpec) -> Result<()> {
+        self.stop()?;
         std::fs::create_dir_all(&self.dir)?;
         std::fs::write(
             self.spec_path(),
@@ -1245,7 +1539,7 @@ impl ServiceManager for ProcessRunner {
         Ok(())
     }
     fn start(&self) -> Result<()> {
-        let _ = self.stop();
+        self.stop()?;
         let spec: ServiceSpec = serde_json::from_slice(&std::fs::read(self.spec_path())?)
             .map_err(|e| Error::Service(format!("service.json: {e}")))?;
         if let Some(parent) = spec.log_path.parent() {
@@ -1267,63 +1561,82 @@ impl ServiceManager for ProcessRunner {
             use std::os::unix::process::CommandExt as _;
             cmd.process_group(0);
         }
-        let child = cmd
-            .spawn()
-            .map_err(|e| Error::Service(format!("start {}: {e}", spec.program.display())))?;
-        std::fs::write(self.pid_path(), child.id().to_string())?;
+        // Record uncertainty before spawn. Every known pre-spawn failure
+        // clears this marker; an unconfirmed post-spawn failure preserves it.
+        let mut pending = std::fs::OpenOptions::new();
+        pending.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            pending.mode(0o600);
+        }
+        drop(pending.open(self.pending_path())?);
+        let mut child = match cmd.spawn() {
+            Ok(child) => child,
+            Err(e) => {
+                std::fs::remove_file(self.pending_path())?;
+                return Err(Error::Service(format!(
+                    "start {}: {e}",
+                    spec.program.display()
+                )));
+            }
+        };
+        let recorded = std::fs::write(self.pid_path(), child.id().to_string());
+        if let Err(e) = recorded {
+            // The actual Child is still unreaped, so its PID cannot be
+            // reused. Ask it to exit gracefully; a driver can use GPUs,
+            // and ownership alone never authorizes forced termination.
+            #[cfg(unix)]
+            unsafe {
+                libc::kill(child.id() as libc::pid_t, libc::SIGTERM);
+            }
+            // Windows has no authenticated graceful endpoint here. Keep
+            // the child in the reaper and preserve pending state while live.
+            if child.try_wait().is_ok_and(|exit| exit.is_some()) {
+                let _ = std::fs::remove_file(self.pid_path());
+                let _ = std::fs::remove_file(self.pending_path());
+            }
+            std::thread::spawn(move || {
+                let _ = child.wait();
+            });
+            return Err(e.into());
+        }
+        let completed = std::fs::remove_file(self.pending_path());
         // Reap it from a thread so it never lingers as a zombie of ours.
-        let mut child = child;
         std::thread::spawn(move || {
             let _ = child.wait();
         });
+        completed?;
         Ok(())
     }
     fn stop(&self) -> Result<()> {
-        let Some(pid) = self.pid() else {
-            return Ok(());
+        match std::fs::symlink_metadata(self.pending_path()) {
+            Ok(_) => {
+                return Err(Error::Service(
+                    "driver launch ownership is unconfirmed; process and service records preserved"
+                        .into(),
+                ));
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.into()),
+        }
+        let raw = match std::fs::read_to_string(self.pid_path()) {
+            Ok(raw) => raw,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(e.into()),
         };
-        #[cfg(unix)]
-        {
-            // `start` made the driver the leader of its own process group:
-            // signal the whole group, so what it started there goes too
-            // (the host's cua daemon, which it starts on the first Space
-            // create; CUA-1804). Only while the pid still leads that group:
-            // a reused pid gets a signal of its own, never its group.
-            // SAFETY: getpgid only reads.
-            let group = unsafe { libc::getpgid(pid as libc::pid_t) } == pid as libc::pid_t;
-            let target = if group {
-                -(pid as libc::pid_t)
-            } else {
-                pid as libc::pid_t
-            };
-            // SAFETY: plain signal delivery to the pid (group) we started.
-            unsafe { libc::kill(target, libc::SIGTERM) };
-            let alive = || {
-                if group {
-                    // SAFETY: signal 0 only checks for existence.
-                    unsafe { libc::kill(target, 0) == 0 }
-                } else {
-                    process_alive(pid)
-                }
-            };
-            for _ in 0..50 {
-                if !alive() {
-                    break;
-                }
-                std::thread::sleep(std::time::Duration::from_millis(100));
-            }
-            if alive() {
-                // SAFETY: as above.
-                unsafe { libc::kill(target, libc::SIGKILL) };
-            }
+        let pid = raw
+            .trim()
+            .parse::<u32>()
+            .ok()
+            .filter(|pid| *pid != 0 && *pid <= i32::MAX as u32);
+        if pid.is_none_or(process_alive) {
+            return Err(Error::Service(
+                "driver process ownership is unconfirmed; process and service records preserved"
+                    .into(),
+            ));
         }
-        #[cfg(not(unix))]
-        {
-            let _ = Command::new("taskkill")
-                .args(["/PID", &pid.to_string(), "/T", "/F"])
-                .output();
-        }
-        let _ = std::fs::remove_file(self.pid_path());
+        std::fs::remove_file(self.pid_path())?;
         Ok(())
     }
     fn uninstall(&self) -> Result<()> {
@@ -1579,7 +1892,12 @@ impl ServiceManager for AppHelper {
     fn kind(&self) -> RunnerKind {
         RunnerKind::AppHelper
     }
+    fn check_reconfiguration(&self) -> Result<()> {
+        require_launchd_stop_policy(&self.target(), &mut run_launchctl)?;
+        Ok(())
+    }
     fn install(&self, spec: &ServiceSpec) -> Result<()> {
+        self.check_reconfiguration()?;
         let mut spec = spec.clone();
         // The service runs only the app's own cua-spacesd; the spec says
         // which launcher it was written for.
@@ -1605,16 +1923,14 @@ impl ServiceManager for AppHelper {
             std::thread::sleep(step);
             waited += step;
         }
-        let kick = || run(Command::new("launchctl").args(["kickstart", "-k", &self.target()]));
-        let mut result = kick();
-        // Started but gone at once with launchd's "could not find the
-        // program" (a stale bundle): register from this app and try once more.
+        let mut result = launchd_start_loaded(&self.target(), &mut run_launchctl);
+        // A failed spawn does not authorize unregistering and replacing a
+        // job that may have acquired a writer since the status query.
         std::thread::sleep(std::time::Duration::from_secs(2));
         if result.is_ok() && !self.state().running && self.spawn_failed() {
-            let _ = self.registration("unregister");
-            helper_registered(&self.registration("register")?, self.channel.app_name())?;
-            std::thread::sleep(std::time::Duration::from_millis(500));
-            result = kick();
+            result = Err(Error::Service(
+                "the helper did not start; job and spec preserved for recovery".into(),
+            ));
         }
         result.map(drop).map_err(|e| {
             let name = self.channel.app_name();
@@ -1625,20 +1941,24 @@ impl ServiceManager for AppHelper {
         })
     }
     fn stop(&self) -> Result<()> {
-        if !self.state().running {
-            return Ok(());
-        }
-        // The launcher passes it on and exits 0, which launchd leaves
-        // stopped (KeepAlive SuccessfulExit=false).
-        run(Command::new("launchctl").args(["kill", "SIGTERM", &self.target()])).map(drop)
+        launchd_graceful_stop(&self.target(), &mut run_launchctl, &mut std::thread::sleep)
     }
     fn uninstall(&self) -> Result<()> {
-        let _ = self.stop();
-        let _ = std::fs::remove_file(&self.spec_path);
-        // Unregistering also takes it out of Login Items.
-        let _ = self.registration("unregister");
-        Ok(())
+        self.stop()?;
+        // Unregistering also takes it out of Login Items. A framework
+        // refusal or unknown status never removes the helper's only spec.
+        let reg = self.registration("unregister")?;
+        if !matches!(reg.status.as_str(), "not-registered" | "not-found") {
+            return Err(Error::Service(format!(
+                "helper unregister is unconfirmed ({}): {}; spec preserved",
+                reg.status,
+                reg.error.unwrap_or_default()
+            )));
+        }
+        wait_launchd_absent(&self.target(), &mut run_launchctl, &mut std::thread::sleep)?;
+        remove_service_record(&self.spec_path)
     }
+
     fn state(&self) -> ServiceState {
         let printed = Command::new("launchctl")
             .args(["print", &self.target()])
@@ -1681,6 +2001,27 @@ fn helper_registered(reg: &HelperRegistration, name: &str) -> Result<()> {
 /// is gone: nothing installed, nothing runs, and nothing can start.
 pub struct MissingAppHelper;
 
+fn require_helper_absent(
+    target: &str,
+    launchctl: &mut dyn FnMut(&[&str]) -> Result<String>,
+) -> Result<()> {
+    if launchd_loaded(target, launchctl)? {
+        return Err(Error::Service(
+            "missing helper app does not prove process exit; records preserved".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn missing_helper_stopped() -> Result<()> {
+    let target = format!(
+        "gui/{}/{}",
+        crate::preflight::current_uid(),
+        CuaChannel::current().helper_label()
+    );
+    require_helper_absent(&target, &mut run_launchctl)
+}
+
 impl ServiceManager for MissingAppHelper {
     fn kind(&self) -> RunnerKind {
         RunnerKind::AppHelper
@@ -1692,10 +2033,10 @@ impl ServiceManager for MissingAppHelper {
         Err(missing_app())
     }
     fn stop(&self) -> Result<()> {
-        Ok(())
+        missing_helper_stopped()
     }
     fn uninstall(&self) -> Result<()> {
-        Ok(())
+        self.stop()
     }
     fn state(&self) -> ServiceState {
         ServiceState {
@@ -1764,25 +2105,7 @@ impl Launchd {
 
     /// Stops it and takes it out of launchd, leaving the plist in place.
     pub fn bootout(&self) -> Result<()> {
-        let target = self.target();
-        if !launchd_loaded(&target, &mut |args: &[&str]| {
-            run(Command::new("launchctl").args(args))
-        }) {
-            return Ok(());
-        }
-        let _ = run(Command::new("launchctl").args(["bootout", &target]));
-        // bootout returns before the teardown ends.
-        for _ in 0..50 {
-            if !launchd_loaded(&target, &mut |args: &[&str]| {
-                run(Command::new("launchctl").args(args))
-            }) {
-                return Ok(());
-            }
-            std::thread::sleep(std::time::Duration::from_millis(100));
-        }
-        Err(Error::Service(format!(
-            "launchd did not let go of {target}"
-        )))
+        launchd_bootout(&self.target(), &mut run_launchctl, &mut std::thread::sleep)
     }
 }
 
@@ -1898,9 +2221,9 @@ mod tests {
                 "print" => {
                     self.prints += 1;
                     if (self.loaded)(self.prints) {
-                        Ok("state = running".into())
+                        Ok("state = running\n\tproperties = abandon process group | inferred program".into())
                     } else {
-                        fail("Could not find service")
+                        Err(Error::NotFound(args[1].into()))
                     }
                 }
                 "bootstrap" => {
@@ -1951,14 +2274,11 @@ mod tests {
     }
 
     #[test]
-    fn launchd_start_kickstarts_a_service_that_is_loaded_after_all() {
+    fn launchd_start_accepts_a_safe_running_service_loaded_after_bootstrap_failure() {
         // Not loaded at first; bootstrap fails (launchd loaded it itself).
         let mut lc = FakeLaunchctl::new(|n| n >= 2, vec![false]);
         lc.restart().unwrap();
-        assert_eq!(
-            lc.calls,
-            ["enable", "print", "bootstrap", "print", "kickstart"]
-        );
+        assert_eq!(lc.calls, ["enable", "print", "bootstrap", "print"]);
     }
 
     #[test]
@@ -1977,6 +2297,296 @@ mod tests {
         assert!(!e.contains("\"launchctl\""), "{e}");
     }
     use super::*;
+
+    #[test]
+    fn loaded_service_stop_policies_reject_legacy_unknown_and_nested_lookalikes() {
+        assert!(safe_systemd_stop_policy(
+            "KillMode=process\nSendSIGKILL=no\n"
+        ));
+        for text in [
+            "",
+            "KillMode=mixed\nSendSIGKILL=no",
+            "KillMode=process\nSendSIGKILL=yes",
+            "KillMode=process\nKillMode=process",
+            "SendSIGKILL=no",
+        ] {
+            assert!(!safe_systemd_stop_policy(text), "{text:?}");
+        }
+        assert!(loaded_launchd_abandons_children(
+            "job = {\n\tproperties = abandon process group | inferred program\n}"
+        ));
+        for text in [
+            "",
+            "\tproperties = keepalive | runatload | inferred program",
+            "\t\tproperties = abandon process group",
+            " properties = abandon process group",
+            "\tproperties = abandon process group impostor",
+            "\tproperties = abandon process group\n\tproperties = keepalive",
+        ] {
+            assert!(!loaded_launchd_abandons_children(text), "{text:?}");
+        }
+        let mut calls = Vec::new();
+        assert!(
+            launchd_bootout(
+                "gui/501/owned",
+                &mut |args| {
+                    calls.push(args[0].to_string());
+                    Ok("\tproperties = keepalive | runatload".into())
+                },
+                &mut |_| {}
+            )
+            .is_err()
+        );
+        assert_eq!(calls, ["print"]);
+    }
+
+    #[test]
+    fn a_job_loaded_after_failed_bootstrap_is_never_forcibly_restarted() {
+        let mut calls = Vec::new();
+        let mut prints = 0;
+        let result = launchd_restart(
+            "gui/501",
+            "gui/501/owned",
+            "/owned.plist",
+            &mut |args| {
+                calls.push(args[0].to_string());
+                match args[0] {
+                    "print" => {
+                        prints += 1;
+                        if prints == 1 {
+                            Err(Error::NotFound("owned".into()))
+                        } else {
+                            Ok("state = running\n\tproperties = keepalive | runatload".into())
+                        }
+                    }
+                    "bootstrap" => Err(Error::Service("bootstrap failed".into())),
+                    _ => Ok(String::new()),
+                }
+            },
+            &mut |_| {},
+        );
+        assert!(result.unwrap_err().to_string().contains("unconfirmed"));
+        assert_eq!(calls, ["enable", "print", "bootstrap", "print"]);
+    }
+
+    #[test]
+    fn app_helper_start_is_idempotent_and_never_forces_an_unknown_or_running_writer() {
+        for state in ["running", "not running", "unknown"] {
+            let mut calls = Vec::new();
+            let result = launchd_start_loaded("gui/501/helper", &mut |args| {
+                calls.push(args.join(" "));
+                Ok(format!(
+                    "state = {state}\n\tproperties = abandon process group"
+                ))
+            });
+            match state {
+                "running" => {
+                    assert!(result.is_ok());
+                    assert_eq!(calls, ["print gui/501/helper"]);
+                }
+                "not running" => {
+                    assert!(result.is_ok());
+                    assert_eq!(calls, ["print gui/501/helper", "kickstart gui/501/helper"]);
+                }
+                _ => {
+                    assert!(result.is_err());
+                    assert_eq!(calls, ["print gui/501/helper"]);
+                }
+            }
+        }
+        let mut calls = Vec::new();
+        assert!(
+            launchd_start_loaded("gui/501/helper", &mut |args| {
+                calls.push(args[0].to_string());
+                Ok("state = running\n\tproperties = keepalive | runatload".into())
+            })
+            .is_err()
+        );
+        assert_eq!(calls, ["print"]);
+    }
+
+    #[test]
+    fn legacy_jobs_are_queried_even_when_their_unit_or_plist_was_deleted() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("absent-record");
+        assert!(!path.exists());
+        let mut calls = Vec::new();
+        assert!(
+            systemd_remove_record(&path, "legacy", &mut |args| {
+                calls.push(args[0].to_string());
+                if args.contains(&"--property=LoadState") {
+                    Ok("loaded".into())
+                } else if args[0] == "show" {
+                    Ok("KillMode=process\nSendSIGKILL=no".into())
+                } else {
+                    Err(Error::Service("stop unconfirmed".into()))
+                }
+            })
+            .is_err()
+        );
+        assert_eq!(calls, ["show", "show", "stop"]);
+        calls.clear();
+        assert!(
+            launchd_remove_record(
+                &path,
+                "gui/501/legacy",
+                &mut |args| {
+                    calls.push(args[0].to_string());
+                    if args[0] == "print" {
+                        Ok("\tproperties = abandon process group".into())
+                    } else {
+                        Err(Error::Service("stop unconfirmed".into()))
+                    }
+                },
+                &mut |_| {}
+            )
+            .is_err()
+        );
+        assert_eq!(calls, ["print", "bootout"]);
+    }
+
+    #[test]
+    fn failed_systemd_queries_stop_or_disable_preserve_the_unit_record() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("owned.service");
+        for failure in ["show", "stop", "disable"] {
+            std::fs::write(&path, b"retain service record").unwrap();
+            let mut calls = Vec::new();
+            let result = systemd_remove_record(&path, "owned", &mut |args| {
+                calls.push(args[0].to_string());
+                if args[0] == failure {
+                    return Err(Error::Service("control denied".into()));
+                }
+                Ok(if args.contains(&"--property=LoadState") {
+                    "loaded".into()
+                } else if args[0] == "show" {
+                    "KillMode=process\nSendSIGKILL=no".into()
+                } else {
+                    String::new()
+                })
+            });
+            assert!(result.is_err());
+            assert_eq!(std::fs::read(&path).unwrap(), b"retain service record");
+            assert_eq!(calls.last().unwrap(), failure);
+        }
+        let mut calls = Vec::new();
+        systemd_remove_record(&path, "owned", &mut |args| {
+            calls.push(args[0].to_string());
+            Err(Error::NotFound("owned".into()))
+        })
+        .unwrap();
+        assert!(!path.exists());
+        assert_eq!(calls, ["show"]);
+        std::fs::write(&path, b"exited unit").unwrap();
+        systemd_remove_record(&path, "owned", &mut |args| {
+            Ok(if args.contains(&"--property=LoadState") {
+                "loaded".into()
+            } else if args[0] == "show" {
+                "KillMode=process\nSendSIGKILL=no".into()
+            } else {
+                String::new()
+            })
+        })
+        .unwrap();
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn uncertain_launchd_teardown_preserves_plist_and_blocks_replacement() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("owned.plist");
+        for failure in ["query", "bootout", "after-stop", "still-loaded"] {
+            std::fs::write(&path, b"retain launch record").unwrap();
+            let mut stopped = false;
+            let mut command = |args: &[&str]| -> Result<String> {
+                match args[0] {
+                    "print" if failure == "query" || (stopped && failure == "after-stop") => {
+                        Err(Error::Service("query denied".into()))
+                    }
+                    "bootout" if failure == "bootout" => Err(Error::Service("stop denied".into())),
+                    "bootout" => {
+                        stopped = true;
+                        Ok(String::new())
+                    }
+                    _ => Ok(
+                        "state = running\n\tproperties = abandon process group | inferred program"
+                            .into(),
+                    ),
+                }
+            };
+            assert!(
+                launchd_remove_record(&path, "gui/501/owned", &mut command, &mut |_| {}).is_err()
+            );
+            assert_eq!(std::fs::read(&path).unwrap(), b"retain launch record");
+        }
+        let mut calls = Vec::new();
+        assert!(launchd_restart("gui/501", "gui/501/owned", "/owned.plist", &mut |args| {
+            calls.push(args[0].to_string());
+            if args[0] == "bootout" { Err(Error::Service("stop unconfirmed".into())) }
+            else { Ok("state = running\n\tproperties = abandon process group | inferred program".into()) }
+        }, &mut |_| {}).is_err());
+        assert_eq!(calls, ["enable", "print", "bootout"]);
+        launchd_remove_record(
+            &path,
+            "gui/501/owned",
+            &mut |_| Err(Error::NotFound("owned".into())),
+            &mut |_| {},
+        )
+        .unwrap();
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn helper_graceful_stop_and_missing_app_require_confirmed_process_absence() {
+        for result in [
+            Ok("state = running\n\tproperties = abandon process group | inferred program".into()),
+            Err(Error::Service("query denied".into())),
+        ] {
+            let mut result = Some(result);
+            assert!(
+                require_helper_absent("gui/501/owned", &mut |_| result.take().unwrap()).is_err()
+            );
+        }
+        require_helper_absent("gui/501/owned", &mut |_| {
+            Err(Error::NotFound("owned".into()))
+        })
+        .unwrap();
+        assert!(
+            launchd_graceful_stop(
+                "gui/501/owned",
+                &mut |_| Ok("unknown state".into()),
+                &mut |_| {}
+            )
+            .is_err()
+        );
+        let mut stopped = false;
+        let mut calls = Vec::new();
+        launchd_graceful_stop(
+            "gui/501/owned",
+            &mut |args| {
+                calls.push(args.join(" "));
+                if args[0] == "kill" {
+                    stopped = true;
+                    return Ok(String::new());
+                }
+                Ok(if stopped {
+                    "state = not running\n\tproperties = abandon process group".into()
+                } else {
+                    "state = running\n\tproperties = abandon process group".into()
+                })
+            },
+            &mut |_| {},
+        )
+        .unwrap();
+        assert_eq!(
+            calls,
+            [
+                "print gui/501/owned",
+                "kill SIGTERM gui/501/owned",
+                "print gui/501/owned"
+            ]
+        );
+    }
 
     #[test]
     fn auto_detection_falls_back_to_a_process_without_systemd() {
@@ -2033,6 +2643,8 @@ mod tests {
         assert!(user.contains("Restart=always"));
         // A Space or the daemon killed for memory does not stop the service.
         assert!(user.contains("OOMPolicy=continue\n"));
+        assert!(user.contains("KillMode=process\n"));
+        assert!(user.contains("SendSIGKILL=no\n"));
         assert!(user.contains("StandardOutput=append:/home/ada/.cua/host/driver.log"));
         let system = systemd_unit(&spec(), true);
         assert!(system.contains("WantedBy=multi-user.target"));
@@ -2055,6 +2667,7 @@ mod tests {
         assert!(p.contains("<string>com.trycua.spacesd.host</string>"));
         assert!(p.contains("<key>LimitLoadToSessionType</key>\n  <string>Aqua</string>"));
         assert!(p.contains("<key>KeepAlive</key>\n  <true/>"));
+        assert!(p.contains("<key>AbandonProcessGroup</key>\n  <true/>"));
         assert!(p.contains("<string>&lt;&amp;&gt;</string>"));
         assert!(p.contains("<key>CUA_ENV_LOG</key>\n    <string>info</string>"));
         assert!(p.contains("<string>/home/ada/.cua/host/machine token</string>"));
@@ -2073,6 +2686,7 @@ mod tests {
         assert!(x.contains("<LogonType>InteractiveToken</LogonType>"));
         assert!(x.contains(r"<UserId>PC\Ada</UserId>"));
         assert!(x.contains("<ExecutionTimeLimit>PT0S</ExecutionTimeLimit>"));
+        assert!(x.contains("<AllowHardTerminate>false</AllowHardTerminate>"));
         assert!(x.contains("<RestartOnFailure>"));
         assert!(x.contains(r"<URI>\Cua\SpacesdHost</URI>"));
         // Arguments: env chain, quoted path with a space, log redirect.
@@ -2447,90 +3061,145 @@ mod tests {
                 .to_string()
                 .contains("--runner launchd")
         );
-        assert!(m.uninstall().is_ok());
     }
 
-    #[cfg(unix)]
-    #[test]
-    fn process_runner_starts_reports_and_stops_a_harmless_process() {
-        // Runs `sleep` from a temp dir: no host effects.
-        let dir = tempfile::tempdir().unwrap();
-        let runner = ProcessRunner {
-            dir: dir.path().join("host"),
-        };
-        assert!(!runner.state().installed);
-        runner
-            .install(&ServiceSpec {
-                program: "/bin/sleep".into(),
-                args: vec!["30".into()],
-                env: vec![],
-                log_path: dir.path().join("host/driver.log"),
-                working_dir: dir.path().into(),
-            })
-            .unwrap();
-        runner.start().unwrap();
-        let state = runner.state();
-        assert!(state.installed && state.running, "{state:?}");
-        runner.uninstall().unwrap();
-        let state = runner.state();
-        assert!(!state.installed && !state.running, "{state:?}");
+    #[cfg(any(unix, windows))]
+    struct OwnedDriver(std::process::Child);
+
+    #[cfg(any(unix, windows))]
+    impl Drop for OwnedDriver {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
     }
 
-    /// What the driver starts in its process group (the host's cua
-    /// daemon, which outlives the `cua daemon start` that spawned it) stops
-    /// with it (CUA-1804).
-    #[cfg(unix)]
-    #[test]
-    fn process_runner_stops_what_the_driver_left_running_in_its_group() {
-        let dir = tempfile::tempdir().unwrap();
-        let child_pid = dir.path().join("child.pid");
+    #[cfg(any(unix, windows))]
+    fn driver_fixture(root: &Path) -> (ProcessRunner, ServiceSpec) {
         let runner = ProcessRunner {
-            dir: dir.path().join("host"),
+            dir: root.join("host"),
         };
-        // A subshell starts a background `sleep` and exits, as `cua daemon
-        // start` does: the sleep is orphaned, still in the driver's group.
-        let script = format!(
-            "(sleep 300 & echo $! > '{}'); exec sleep 300",
-            child_pid.display()
+        let spec = ServiceSpec {
+            program: root.join("uninvoked-driver"),
+            args: vec![],
+            env: vec![],
+            log_path: root.join("host/driver.log"),
+            working_dir: root.into(),
+        };
+        runner.install(&spec).unwrap();
+        (runner, spec)
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn a_live_persisted_driver_pid_never_authorizes_stop_restart_or_uninstall() {
+        let root = tempfile::tempdir().unwrap();
+        let (runner, spec) = driver_fixture(root.path());
+        #[cfg(unix)]
+        let mut command = {
+            use std::os::unix::process::CommandExt;
+            let mut command = Command::new("sleep");
+            command.arg("300").process_group(0);
+            command
+        };
+        #[cfg(windows)]
+        let mut command = {
+            let mut command = Command::new("powershell.exe");
+            command.args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                "Start-Sleep -Seconds 300",
+            ]);
+            command
+        };
+        let mut child = OwnedDriver(command.spawn().unwrap());
+        std::fs::write(runner.pid_path(), child.0.id().to_string()).unwrap();
+        let before = std::fs::read(runner.spec_path()).unwrap();
+        let pid_before = std::fs::read(runner.pid_path()).unwrap();
+        for result in [
+            runner.stop(),
+            runner.start(),
+            runner.install(&spec),
+            runner.uninstall(),
+        ] {
+            assert!(result.unwrap_err().to_string().contains("unconfirmed"));
+            assert!(
+                child.0.try_wait().unwrap().is_none(),
+                "foreign Child survives"
+            );
+            assert_eq!(std::fs::read(runner.spec_path()).unwrap(), before);
+            assert_eq!(std::fs::read(runner.pid_path()).unwrap(), pid_before);
+        }
+    }
+
+    #[cfg(any(unix, windows))]
+    #[tokio::test]
+    async fn host_setup_preserves_files_before_an_unconfirmed_process_is_reconfigured() {
+        let root = tempfile::tempdir().unwrap();
+        let (runner, _) = driver_fixture(root.path());
+        std::fs::write(runner.pending_path(), b"unconfirmed launch").unwrap();
+        let before = std::fs::read(runner.spec_path()).unwrap();
+        let host = crate::Host::new(root.path()).with_service_manager(std::sync::Arc::new(
+            ProcessRunner {
+                dir: runner.dir.clone(),
+            },
+        ));
+        let options = crate::SetupOptions::direct("127.0.0.1:0".parse().unwrap());
+        let error = host
+            .setup(options, &crate::StaticToken("unused".into()))
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("unconfirmed"));
+        assert_eq!(std::fs::read(runner.spec_path()).unwrap(), before);
+        assert_eq!(
+            std::fs::read(runner.pending_path()).unwrap(),
+            b"unconfirmed launch"
         );
-        runner
-            .install(&ServiceSpec {
-                program: "/bin/sh".into(),
-                args: vec!["-c".into(), script],
-                env: vec![],
-                log_path: dir.path().join("host/driver.log"),
-                working_dir: dir.path().into(),
-            })
-            .unwrap();
-        runner.start().unwrap();
-        let mut pid = None;
-        for _ in 0..50 {
-            pid = std::fs::read_to_string(&child_pid)
-                .ok()
-                .and_then(|p| p.trim().parse::<u32>().ok());
-            if pid.is_some() {
-                break;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(100));
+        assert!(!host.paths().config().exists());
+        assert!(!host.paths().env_token().exists());
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn a_failed_spawn_clears_pending_state_but_an_uncertain_launch_preserves_it() {
+        let root = tempfile::tempdir().unwrap();
+        let (runner, _) = driver_fixture(root.path());
+        assert!(runner.start().is_err(), "fixture executable does not exist");
+        assert!(!runner.pending_path().exists());
+        assert!(!runner.pid_path().exists());
+        std::fs::write(runner.pending_path(), b"uncertain spawn").unwrap();
+        for result in [runner.stop(), runner.start(), runner.uninstall()] {
+            assert!(result.unwrap_err().to_string().contains("unconfirmed"));
+            assert_eq!(
+                std::fs::read(runner.pending_path()).unwrap(),
+                b"uncertain spawn"
+            );
+            assert!(runner.spec_path().exists());
         }
-        let pid = pid.expect("the background child started");
-        assert!(process_alive(pid));
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn an_exited_driver_record_can_be_cleared_but_an_unknown_record_is_preserved() {
+        let root = tempfile::tempdir().unwrap();
+        let (runner, _) = driver_fixture(root.path());
+        #[cfg(unix)]
+        let mut child = Command::new("true").spawn().unwrap();
+        #[cfg(windows)]
+        let mut child = Command::new("cmd").args(["/C", "exit 0"]).spawn().unwrap();
+        let pid = child.id();
+        child.wait().unwrap();
+        std::fs::write(runner.pid_path(), pid.to_string()).unwrap();
+        runner.stop().unwrap();
+        assert!(!runner.pid_path().exists());
+        std::fs::write(runner.pid_path(), b"unknown").unwrap();
+        assert!(runner.uninstall().is_err());
+        assert_eq!(std::fs::read(runner.pid_path()).unwrap(), b"unknown");
+        assert!(runner.spec_path().exists());
+        std::fs::write(runner.pid_path(), pid.to_string()).unwrap();
         runner.uninstall().unwrap();
-        // The orphan is reaped by init (launchd) a moment after it dies.
-        let mut alive = true;
-        for _ in 0..50 {
-            alive = process_alive(pid);
-            if !alive {
-                break;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(100));
-        }
-        if alive {
-            // Never leave it behind, whatever the assertion says.
-            // SAFETY: the pid this test started.
-            unsafe { libc::kill(pid as libc::pid_t, libc::SIGKILL) };
-        }
-        assert!(!alive, "the driver's background child outlived uninstall");
+        assert!(!runner.spec_path().exists());
     }
 }
 
