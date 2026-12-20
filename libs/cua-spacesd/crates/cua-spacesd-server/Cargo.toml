@@ -80,7 +80,7 @@ uuid.workspace = true
 anyhow = "1"
 portable-pty = "0.9"
 # The Cua Volume drive: GetLogicalDrives, GetDriveTypeW, WNetGetConnectionW.
-windows-sys = { version = "0.61", features = ["Win32_Storage_FileSystem", "Win32_NetworkManagement_WNet"] }
+windows-sys = { version = "0.61", features = ["Win32_Storage_FileSystem", "Win32_NetworkManagement_WNet", "Win32_Foundation", "Win32_Security", "Win32_Security_Authorization", "Win32_System_Threading", "Win32_System_Memory"] }
 
 # SHA-256 with the CPU's SHA instructions on arm64 (Apple silicon, Graviton):
 # every transferred byte is hashed, and the portable code is about 5x slower.

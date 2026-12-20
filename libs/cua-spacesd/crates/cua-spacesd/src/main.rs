@@ -928,7 +928,7 @@ async fn serve(args: ServeArgs, join: Option<JoinArgs>) -> Result<Exit, BoxError
         .and_then(|j| j.host_policy.clone())
         .or_else(|| direct_host_policy.clone())
     {
-        builder = builder.provider(Arc::new(
+        builder = builder.myflip_host_policy(policy.clone()).provider(Arc::new(
             cua_spacesd_server::host_spaces::HostSpacesProvider::new(policy),
         ));
     }

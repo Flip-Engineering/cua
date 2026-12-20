@@ -73,6 +73,7 @@ pub struct ServerBuilder {
     ctx: ServerContext,
     providers: Vec<Arc<dyn ServiceProvider>>,
     tools: Option<Arc<dyn ToolProvider>>,
+    myflip_host_policy: Option<std::path::PathBuf>,
     teleport_receiver: Option<Arc<Receiver>>,
     diagnoser: Option<Arc<dyn Diagnoser>>,
 }
@@ -84,6 +85,7 @@ impl ServerBuilder {
             ctx,
             providers: Vec::new(),
             tools: None,
+            myflip_host_policy: None,
             teleport_receiver: None,
             diagnoser: None,
         }
@@ -99,6 +101,12 @@ impl ServerBuilder {
     /// unset, the first provider's [`ServiceProvider::tool_provider`] is used.
     pub fn tools(mut self, tools: Arc<dyn ToolProvider>) -> Self {
         self.tools = Some(tools);
+        self
+    }
+
+    /// Adds Flip's fixed read-only local GPU probe.
+    pub fn myflip_host_policy(mut self, policy: std::path::PathBuf) -> Self {
+        self.myflip_host_policy = Some(policy);
         self
     }
 
@@ -122,6 +130,10 @@ impl ServerBuilder {
         let tools = self
             .tools
             .or_else(|| providers.iter().find_map(|p| p.tool_provider()));
+        let tools = match self.myflip_host_policy {
+            Some(policy) => Some(Arc::new(crate::myflip_host::HostTools::new(tools, policy)) as Arc<dyn ToolProvider>),
+            None => tools,
+        };
         let receiver = self.teleport_receiver.unwrap_or_else(|| {
             let home = ctx
                 .config()

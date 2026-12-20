@@ -881,6 +881,10 @@ pub fn advertised_risk_for(tool: &str) -> RiskAssessment {
         | "health_report"
         | "probe" => RiskClass::R0,
 
+        // Reviewed fixed connector reads; arguments are bounded by the provider.
+        "myflip_host_gpu_support" | "myflip_vm_access" => RiskClass::R0,
+        "myflip_vm_reboot" | "myflip_connector_uninstall" => RiskClass::R1,
+
         // Local reversible control and lifecycle operations.
         "click"
         | "double_click"
@@ -2086,3 +2090,15 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+mod myflip_connector_risk_tests {
+use super::*;
+#[test] fn only_reviewed_fixed_connector_reads_get_metadata_risk() {
+for name in ["myflip_host_gpu_support","myflip_vm_access"] {assert_eq!(advertised_risk_for(name).class,RiskClass::R0);assert_eq!(classify_tool_call(name,&serde_json::json!({})).class,RiskClass::R0);}
+assert_eq!(advertised_risk_for("myflip_host_shell").class,RiskClass::Unclassified);
+}
+}
+
+#[cfg(test)]
+mod myflip_vm_reboot_risk_test { use super::*; #[test] fn owned_vm_reboot_is_reviewed_mutation() { assert_eq!(advertised_risk_for("myflip_vm_reboot").class,RiskClass::R1); assert_eq!(classify_tool_call("myflip_vm_reboot",&serde_json::json!({})).class,RiskClass::R1); } }
