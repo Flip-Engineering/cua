@@ -881,6 +881,14 @@ pub fn advertised_risk_for(tool: &str) -> RiskAssessment {
         | "health_report"
         | "probe" => RiskClass::R0,
 
+        // Fixed Flip connector control-plane reads. GPU has no caller-controlled
+        // placement/command; VM access validates the provider-owned VM and exact
+        // workspace before returning credentials internally (never model text).
+        "myflip_host_gpu_support" | "myflip_vm_access" => RiskClass::R0,
+        // Reversible lifecycle control of one validated provider-owned VM.
+        // This is a mutation, never a host OS reboot or a read-only claim.
+        "myflip_vm_reboot" | "myflip_connector_uninstall" => RiskClass::R1,
+
         // Local reversible control and lifecycle operations.
         "click"
         | "double_click"
@@ -2084,5 +2092,21 @@ mod tests {
             status["daemon_authorization_ceiling"]["allowed_modes"],
             serde_json::json!(["standard"])
         );
+    }
+}
+
+
+#[cfg(test)]
+mod myflip_connector_risk_tests {
+    use super::*;
+    #[test]
+    fn only_reviewed_fixed_connector_reads_get_metadata_risk() {
+        for name in ["myflip_host_gpu_support", "myflip_vm_access"] {
+            assert_eq!(advertised_risk_for(name).class, RiskClass::R0);
+            assert_eq!(classify_tool_call(name, &serde_json::json!({})).class, RiskClass::R0);
+        }
+        assert_eq!(advertised_risk_for("myflip_host_shell").class, RiskClass::Unclassified);
+        assert_eq!(advertised_risk_for("myflip_vm_reboot").class, RiskClass::R1);
+        assert_eq!(advertised_risk_for("myflip_connector_uninstall").class, RiskClass::R1);
     }
 }

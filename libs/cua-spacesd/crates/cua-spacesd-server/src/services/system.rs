@@ -982,6 +982,10 @@ impl SystemService for SystemServiceImpl {
         }
         let grace =
             crate::util::duration(body.grace_period.as_ref()).unwrap_or(Duration::from_secs(5));
+        // No successful shutdown/maintenance response while a CPU metadata
+        // helper's actual exit is uncertain. No native getter runs here.
+        self.ctx.myflip_gpu_inventory_custody().shutdown().await
+            .map_err(Status::unavailable)?;
         tracing::warn!(?mode, reason = %body.reason, "shutdown requested");
         let ctx = self.ctx.clone();
         tokio::spawn(async move {

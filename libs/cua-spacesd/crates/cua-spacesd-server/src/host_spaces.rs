@@ -278,7 +278,7 @@ impl HostJobsImpl {
     async fn client<T>(
         &self,
         req: &Request<T>,
-    ) -> Result<(HostJobsServiceClient<tonic::transport::Channel>, String), Status> {
+    ) -> Result<(HostJobsServiceClient<crate::myflip_host::DaemonChannel>, String), Status> {
         let policy = read_policy(&self.0.policy_file)?;
         if let Some(refusal) = peer_refusal(&policy, crate::peer::peer_of(req)) {
             return Err(refusal);
@@ -486,7 +486,7 @@ static STARTING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 pub(crate) async fn daemon_channel(
     daemon: &SpacesDaemon,
-) -> Result<tonic::transport::Channel, Status> {
+) -> Result<crate::myflip_host::DaemonChannel, Status> {
     #[cfg(unix)]
     {
         let socket = PathBuf::from(&daemon.socket);
@@ -503,11 +503,11 @@ pub(crate) async fn daemon_channel(
                 .await
         };
         if let Ok(ch) = connect(socket.clone()).await {
-            return Ok(ch);
+            return Ok(crate::myflip_host::with_auth(ch, None));
         }
         let _starting = STARTING.lock().await;
         if let Ok(ch) = connect(socket.clone()).await {
-            return Ok(ch);
+            return Ok(crate::myflip_host::with_auth(ch, None));
         }
         let Some(bin) = daemon.cua_bin.as_deref().filter(|b| !b.is_empty()) else {
             return Err(status(
@@ -530,7 +530,7 @@ pub(crate) async fn daemon_channel(
         let deadline = tokio::time::Instant::now() + DAEMON_START_WAIT;
         loop {
             if let Ok(ch) = connect(socket.clone()).await {
-                return Ok(ch);
+                return Ok(crate::myflip_host::with_auth(ch, None));
             }
             if tokio::time::Instant::now() >= deadline {
                 return Err(status(
@@ -547,12 +547,9 @@ pub(crate) async fn daemon_channel(
     }
     #[cfg(not(unix))]
     {
-        let _ = daemon;
-        Err(status(
-            Code::Unimplemented,
-            ErrorReason::FeatureUnsupported,
-            "providing Spaces from a Windows host is not supported yet",
-        ))
+        // The connector owns this private daemon. Only its authenticated
+        // loopback endpoint is accepted; its bearer token never leaves the host.
+        crate::myflip_host::windows_channel(PathBuf::from(&daemon.cua_home).as_path()).await
     }
 }
 
@@ -561,7 +558,7 @@ impl HostSpacesImpl {
     async fn forward_to<T>(
         &self,
         req: &Request<T>,
-    ) -> Result<(HostSpacesServiceClient<tonic::transport::Channel>, String), Status> {
+    ) -> Result<(HostSpacesServiceClient<crate::myflip_host::DaemonChannel>, String), Status> {
         self.forward(req, true).await
     }
 
@@ -572,7 +569,7 @@ impl HostSpacesImpl {
         &self,
         req: &Request<T>,
         provided: bool,
-    ) -> Result<(HostSpacesServiceClient<tonic::transport::Channel>, String), Status> {
+    ) -> Result<(HostSpacesServiceClient<crate::myflip_host::DaemonChannel>, String), Status> {
         let policy = read_policy(&self.policy_file)?;
         if let Some(refusal) = peer_refusal(&policy, crate::peer::peer_of(req)) {
             return Err(refusal);
@@ -684,7 +681,7 @@ impl HostSnapshotsImpl {
         req: &Request<T>,
     ) -> Result<
         (
-            HostSnapshotsServiceClient<tonic::transport::Channel>,
+            HostSnapshotsServiceClient<crate::myflip_host::DaemonChannel>,
             String,
         ),
         Status,

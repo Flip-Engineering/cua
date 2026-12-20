@@ -410,6 +410,11 @@ fn main() {
     // it was started with (see `cua_spacesd_server::privilege`).
     #[cfg(unix)]
     cua_spacesd_server::privilege::confine();
+    // Exact internal CPU-only entry, after privilege confinement and before
+    // any SDK/driver/graphics/listener initialization.
+    if let Some(code) = cua_spacesd_server::myflip_gpu_inventory::early_entry() {
+        std::process::exit(code);
+    }
     cua_driver_core::build_info::init(GIT_SHA);
     promote_spacesd_env_vars();
     let cli = Cli::parse();
@@ -928,7 +933,7 @@ async fn serve(args: ServeArgs, join: Option<JoinArgs>) -> Result<Exit, BoxError
         .and_then(|j| j.host_policy.clone())
         .or_else(|| direct_host_policy.clone())
     {
-        builder = builder.provider(Arc::new(
+        builder = builder.myflip_host_policy(policy.clone()).provider(Arc::new(
             cua_spacesd_server::host_spaces::HostSpacesProvider::new(policy),
         ));
     }

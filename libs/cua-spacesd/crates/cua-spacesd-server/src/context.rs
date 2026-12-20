@@ -62,6 +62,7 @@ struct Inner {
     started: Instant,
     started_wall: SystemTime,
     shutdown: CancellationToken,
+    myflip_gpu_inventory: Arc<crate::myflip_gpu_inventory::Custody>,
     restart: AtomicBool,
     cursor_probe: AtomicBool,
     media_sessions: AtomicU32,
@@ -128,6 +129,7 @@ impl ServerContext {
                 started: Instant::now(),
                 started_wall: SystemTime::now(),
                 shutdown: CancellationToken::new(),
+                myflip_gpu_inventory: Arc::new(crate::myflip_gpu_inventory::Custody::default()),
                 restart: AtomicBool::new(false),
                 cursor_probe: AtomicBool::new(cursor_probe),
                 media_sessions: AtomicU32::new(0),
@@ -141,6 +143,10 @@ impl ServerContext {
                 machine_renewals: tokio::sync::watch::channel(0).0,
             }),
         }
+    }
+
+    pub(crate) fn myflip_gpu_inventory_custody(&self) -> Arc<crate::myflip_gpu_inventory::Custody> {
+        self.inner.myflip_gpu_inventory.clone()
     }
 
     /// Static configuration.
