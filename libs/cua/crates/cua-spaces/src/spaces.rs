@@ -723,7 +723,7 @@ pub(crate) struct Inner {
     pub(crate) download_dir: PathBuf,
     connections: tokio::sync::Mutex<HashMap<String, Space>>,
     /// Queue cold registry lookups before they occupy a blocking-pool thread.
-    connect_registry: tokio::sync::Mutex<()>,
+    connect_registry: Arc<tokio::sync::Mutex<()>>,
     /// The relay session (online, connected at) of the computer behind each
     /// cached connection when it was made: a computer that reconnected since
     /// (its cua-spacesd restarted) is dialed again ([`session_changed`]).
@@ -1982,9 +1982,12 @@ impl Spaces {
         // connects. Keep the app's probe deadlines and unrelated network duties
         // runnable while the registry serves one cold lookup at a time.
         let (id, key, record, name, credential) = {
-            let _turn = self.inner.connect_registry.lock().await;
+            let turn = self.inner.connect_registry.clone().lock_owned().await;
             let inner = self.inner.clone();
             tokio::task::spawn_blocking(move || {
+                // Cancelling the async caller cannot interrupt an in-flight disk
+                // read. Keep its place until the blocking operation actually ends.
+                let _turn = turn;
                 let record = inner.registry.get(&key)?;
                 let name = match (&id, &record) {
                     (_, Some(record)) => Some(record.name.clone()),
@@ -4772,6 +4775,71 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn cancelling_cold_lookups_keeps_an_unrelated_blocking_thread_available() {
+        tokio::runtime::Builder::new_current_thread()
+            .max_blocking_threads(2)
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async {
+                let home = tempfile::tempdir().unwrap();
+                let independent = home.path().join("independent");
+                std::fs::write(&independent, b"ready").unwrap();
+                let spaces = Spaces::builder().home(home.path()).build();
+                let before = spaces.registry().spaces_reads();
+                let holder = spaces.clone();
+                let (locked_tx, locked) = tokio::sync::oneshot::channel();
+                let (release, wait) = std::sync::mpsc::channel();
+                let thread = std::thread::spawn(move || {
+                    holder
+                        .registry()
+                        .update_meta("local:held", |_| {
+                            locked_tx.send(()).unwrap();
+                            wait.recv_timeout(Duration::from_secs(10)).unwrap();
+                        })
+                        .unwrap();
+                });
+                locked.await.unwrap();
+
+                let connect = |name: &str| {
+                    let me = spaces.clone();
+                    let key = format!("local:{name}");
+                    tokio::spawn(async move {
+                        me.connect_space(SpaceId::parse(&key).unwrap(), key).await
+                    })
+                };
+                let first = connect("first");
+                while spaces.inner.connect_registry.try_lock().is_ok() {
+                    tokio::task::yield_now().await;
+                }
+                first.abort();
+                assert!(first.await.unwrap_err().is_cancelled());
+                let waiting = connect("second");
+                tokio::task::yield_now().await;
+                let mut unrelated =
+                    tokio::task::spawn_blocking(move || std::fs::read(independent).unwrap());
+                let completed = tokio::time::timeout(Duration::from_secs(1), &mut unrelated).await;
+                waiting.abort();
+                assert!(waiting.await.unwrap_err().is_cancelled());
+                // Release before inspecting results, including the failing control.
+                release.send(()).unwrap();
+                thread.join().unwrap();
+                let _turn = spaces.inner.connect_registry.lock().await;
+                assert_eq!(
+                    completed
+                        .expect("an unrelated blocking read ran while the registry was busy")
+                        .unwrap(),
+                    b"ready"
+                );
+                assert_eq!(
+                    spaces.registry().spaces_reads() - before,
+                    1,
+                    "the cancelled waiter never started a disk read"
+                );
+            });
+    }
 
     #[test]
     fn a_windows_create_from_a_mac_is_refused_in_plain_words() {
