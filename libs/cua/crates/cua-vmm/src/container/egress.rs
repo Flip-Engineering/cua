@@ -44,7 +44,8 @@
 //! network is `none` gets a file without a server. The file is rewritten at
 //! every start and every change of the network settings. A container made
 //! before this has no such mount: its `resolv.conf` is written through an
-//! exec once it runs.
+//! exec once it runs. Older gVisor desktops retain this configuration for
+//! the next engine restart via the image's existing startup hook directory.
 
 use std::net::Ipv4Addr;
 use std::path::PathBuf;
@@ -410,6 +411,10 @@ const RESOLV_DIR: &str = "/var/lib/cua/resolv";
 /// The guest path the file is mounted at.
 const RESOLV_TARGET: &str = "/etc/resolv.conf";
 
+// gVisor discards writes to Docker's resolv.conf mount on every restart.
+// Only desktops with the startup hook directory need a persistent copy.
+const GUEST_RESOLVER: &str = include_str!("guest-resolver.sh");
+
 /// The engine-host script that writes `$1` as container `$2`'s resolv.conf
 /// (in place, so a mounted file follows).
 const WRITE_RESOLV: &str = r#"mkdir -p /var/lib/cua/resolv && printf '%s' "$1" > "/var/lib/cua/resolv/$2.conf" && chmod 644 "/var/lib/cua/resolv/$2.conf""#;
@@ -636,19 +641,30 @@ impl ContainerRuntime {
         if !running || !file_name_ok(name) {
             return Ok(());
         }
-        use crate::exec::{ExecRequest, GuestExec};
-        let text = resolver::resolv_conf(servers);
-        let req = ExecRequest::sh(format!("cat > {RESOLV_TARGET}"))
-            .stdin(text.into_bytes())
-            .timeout(HELPER_TIMEOUT);
-        let req = ExecRequest {
-            user: Some("0".into()),
-            ..req
+        let script = if Self::isolation_from(i) == crate::Isolation::Gvisor {
+            GUEST_RESOLVER
+        } else {
+            "cat > /etc/resolv.conf"
         };
-        if let Err(e) = self.exec_handle(name).exec(req).await {
-            tracing::warn!(container = name, error = %e, "could not write the resolv.conf of a container made before Cua mounted one");
-        }
+        self.write_guest_resolver(name, script, resolver::resolv_conf(servers))
+            .await;
         Ok(())
+    }
+
+    async fn write_guest_resolver(&self, name: &str, script: &str, text: String) {
+        use crate::exec::{ExecRequest, GuestExec};
+        let req = ExecRequest::sh(script)
+            .stdin(text.into_bytes())
+            .user("0")
+            .timeout(HELPER_TIMEOUT);
+        let write = self
+            .exec_handle(name)
+            .exec(req)
+            .await
+            .and_then(|out| out.check("write guest DNS"));
+        if let Err(e) = write {
+            tracing::warn!(container = name, error = %e, "could not write the guest resolver");
+        }
     }
 
     /// The bridge device of Docker network `net` (`docker0` for `bridge`).
@@ -1278,15 +1294,12 @@ impl ContainerRuntime {
     /// so the container's resolv.conf is rewritten to name them. Best effort:
     /// a container that keeps the embedded resolver is as it was before.
     async fn fix_gvisor_dns(&self, name: &str) {
-        let runtime = self
-            .docker
-            .inspect_container(name, None)
-            .await
-            .ok()
-            .and_then(|i| i.host_config)
-            .and_then(|h| h.runtime)
-            .unwrap_or_default();
-        if runtime != "runsc" {
+        let Ok(Some(i)) = self.inspect(name).await else {
+            return;
+        };
+        if Self::isolation_from(&i) != crate::Isolation::Gvisor
+            || has_resolv_bind(i.host_config.as_ref().and_then(|h| h.binds.as_ref()))
+        {
             return;
         }
         let Ok(current) = self.exec_capture(name, &["cat", "/etc/resolv.conf"]).await else {
@@ -1295,43 +1308,14 @@ impl ContainerRuntime {
         if !uses_embedded_resolver(&current) {
             return;
         }
-        let Ok(probe) = self
-            .engine_sh(
-                r#"for f in /etc/resolv.conf /run/systemd/resolve/resolv.conf; do
-  [ -r "$f" ] && sed -n 's/^nameserver[[:space:]]*\([0-9a-fA-F:.]*\).*/dns=\1/p' "$f"
-done"#,
-                &[],
-            )
-            .await
-        else {
+        // Select exactly what the network policy allows, including a Space
+        // with no DNS. Never persist an independent list of upstream servers.
+        let Ok(ctx) = self.dns_context().await else {
             return;
         };
-        let resolvers: Vec<IpAddr> = probe
-            .stdout
-            .lines()
-            .filter_map(|l| l.strip_prefix("dns=").and_then(|v| v.trim().parse().ok()))
-            .filter(|ip: &IpAddr| !ip.is_loopback())
-            .collect();
-        let Some(text) = resolv_conf_for(&resolvers) else {
-            tracing::warn!(
-                container = name,
-                "no engine resolver to give a gVisor container"
-            );
-            return;
-        };
-        let write = format!(
-            "printf '%s' '{}' > /etc/resolv.conf",
-            text.replace('\'', "")
-        );
-        if let Err(e) = self
-            .exec_capture_as(name, &["sh", "-c", &write], Some("0"))
-            .await
-        {
-            tracing::warn!(
-                container = name,
-                "could not set the container's resolver: {e}"
-            );
-        }
+        let servers = guest_servers(settings(name).as_ref(), &ctx);
+        self.write_guest_resolver(name, GUEST_RESOLVER, resolver::resolv_conf(&servers))
+            .await;
     }
 }
 
@@ -1343,19 +1327,6 @@ pub(crate) fn uses_embedded_resolver(resolv_conf: &str) -> bool {
         .map(str::trim)
         .collect();
     !names.is_empty() && names.iter().all(|n| *n == "127.0.0.11")
-}
-
-/// The resolv.conf that names `resolvers` (none: nothing to write).
-pub(crate) fn resolv_conf_for(resolvers: &[IpAddr]) -> Option<String> {
-    if resolvers.is_empty() {
-        return None;
-    }
-    let mut out = String::new();
-    for r in resolvers.iter().take(3) {
-        out.push_str(&format!("nameserver {r}\n"));
-    }
-    out.push_str("options ndots:0\n");
-    Some(out)
 }
 
 #[cfg(test)]
@@ -1377,7 +1348,7 @@ mod tests {
     }
 
     #[test]
-    fn a_gvisor_container_is_given_the_engine_hosts_resolvers() {
+    fn only_the_embedded_resolver_needs_repair() {
         let embedded = "# Generated by Docker\nnameserver 127.0.0.11\noptions ndots:0\n";
         assert!(uses_embedded_resolver(embedded));
         assert!(!uses_embedded_resolver("nameserver 192.168.5.1\n"));
@@ -1385,12 +1356,47 @@ mod tests {
             "nameserver 127.0.0.11\nnameserver 1.1.1.1\n"
         ));
         assert!(!uses_embedded_resolver(""));
-        let ips: Vec<IpAddr> = vec!["192.168.5.1".parse().unwrap(), "1.1.1.1".parse().unwrap()];
-        assert_eq!(
-            resolv_conf_for(&ips).as_deref(),
-            Some("nameserver 192.168.5.1\nnameserver 1.1.1.1\noptions ndots:0\n")
-        );
-        assert!(resolv_conf_for(&[]).is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_gvisor_desktop_restores_only_dockers_embedded_resolver_on_reboot() {
+        use std::{fs, process::Command};
+
+        let root = tempfile::tempdir().unwrap();
+        let file = root.path().join("resolv.conf");
+        let hooks = root.path().join("hooks");
+        fs::create_dir(&hooks).unwrap();
+        // Use the actual installer and source its output just like the image.
+        let installer = GUEST_RESOLVER
+            .replace("/etc/resolv.conf", "./resolv.conf")
+            .replace("/opt/cua/entrypoint.d", "./hooks");
+        let run = |script: &str, data: &str| {
+            let input = root.path().join("input");
+            fs::write(&input, data).unwrap();
+            let status = Command::new("sh")
+                .args(["-ec", script])
+                .current_dir(root.path())
+                .stdin(fs::File::open(input).unwrap())
+                .status()
+                .unwrap();
+            assert!(status.success());
+        };
+        let boot = "for hook in ./hooks/*.sh; do . \"$hook\"; done";
+        let embedded = "nameserver 127.0.0.11\n";
+        let configured = "nameserver 192.0.2.3\n";
+        for servers in [vec!["192.0.2.1".parse().unwrap()], vec![]] {
+            let expected = resolver::resolv_conf(&servers);
+            fs::write(&file, embedded).unwrap();
+            run(&installer, &expected);
+            assert_eq!(fs::read_to_string(&file).unwrap(), expected);
+            fs::write(&file, embedded).unwrap();
+            run(boot, "");
+            assert_eq!(fs::read_to_string(&file).unwrap(), expected);
+            fs::write(&file, configured).unwrap();
+            run(boot, "");
+            assert_eq!(fs::read_to_string(&file).unwrap(), configured);
+        }
     }
 
     #[test]
